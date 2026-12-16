@@ -1,0 +1,8 @@
+dist
+coverage
+pnpm-lock.yaml
+.local
+.claude
+AGENTS.md
+CLAUDE.md
+LICENSE.md
