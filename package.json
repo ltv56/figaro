@@ -14,6 +14,7 @@
     "start": "node dist/main.js",
     "db:migrate": "node dist/db/migrate-cli.js",
     "db:seed": "node dist/db/seed-cli.js",
+    "eval:search": "node dist/eval/search-eval.js",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --type-aware",
     "format": "prettier --write .",
@@ -28,7 +29,8 @@
     "kysely": "^0.29.9",
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2"
+    "rxjs": "^7.8.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@nestjs/cli": "^12.0.15",

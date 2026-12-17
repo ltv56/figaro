@@ -1,17 +1,7 @@
 import { Kysely, PostgresDialect } from 'kysely';
 import type { Pool } from 'pg';
+import { normalizeVietnamese } from '../matching/normalize.js';
 import type { Database } from './types.js';
-
-export function normalizeVietnamese(input: string): string {
-  return input
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 export interface SeedResult {
   tenantId: string;
