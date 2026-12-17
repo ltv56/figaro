@@ -1,0 +1,334 @@
+import type { Transaction } from 'kysely';
+import { z } from 'zod';
+import type { Database } from '../db/types.js';
+import { isValidAlias, normalizeVietnamese } from '../matching/normalize.js';
+
+export interface CsvImportError {
+  row: number;
+  field: string;
+  message: string;
+}
+
+export type CsvImportResult =
+  | {
+      ok: true;
+      productsUpserted: number;
+      unitsUpserted: number;
+      pricesUpserted: number;
+      aliasesUpserted: number;
+    }
+  | {
+      ok: false;
+      errors: CsvImportError[];
+    };
+
+const REQUIRED_HEADERS = [
+  'sku',
+  'name',
+  'category',
+  'unit_name',
+  'base_qty',
+  'is_default',
+  'tier',
+  'price_vnd',
+  'on_hand',
+  'aliases',
+] as const;
+
+const CsvRowSchema = z.object({
+  sku: z.string().trim().min(1, 'sku is required'),
+  name: z.string().trim().min(1, 'name is required'),
+  category: z.string().trim().default(''),
+  unit_name: z.string().trim().min(1, 'unit_name is required'),
+  base_qty: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'base_qty must be a positive integer')
+    .transform(Number)
+    .refine((n) => Number.isSafeInteger(n) && n > 0, 'base_qty must be > 0'),
+  is_default: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .refine(
+      (v) => v === 'true' || v === 'false' || v === '1' || v === '0',
+      'must be boolean',
+    )
+    .transform((v) => v === 'true' || v === '1'),
+  tier: z.string().trim().min(1, 'tier is required'),
+  price_vnd: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'price_vnd must be a non-negative integer')
+    .transform(Number)
+    .refine((n) => Number.isSafeInteger(n) && n >= 0, 'price_vnd must be >= 0'),
+  on_hand: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'on_hand must be a non-negative integer')
+    .transform(Number)
+    .refine((n) => Number.isSafeInteger(n) && n >= 0, 'on_hand must be >= 0'),
+  aliases: z.string().default(''),
+});
+
+type ParsedRow = z.infer<typeof CsvRowSchema>;
+
+function parseCsvLines(csvText: string): string[][] {
+  const text = csvText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      row.push(cell);
+      cell = '';
+      if (row.some((c) => c.trim().length > 0)) {
+        rows.push(row);
+      }
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    if (row.some((c) => c.trim().length > 0)) {
+      rows.push(row);
+    }
+  }
+
+  return rows;
+}
+
+export async function importCatalogCsv(
+  trx: Transaction<Database>,
+  input: {
+    tenantId: string;
+    warehouseId: string;
+    csvText: string;
+    validFrom?: Date;
+  },
+): Promise<CsvImportResult> {
+  const rawRows = parseCsvLines(input.csvText);
+  if (rawRows.length < 2) {
+    return {
+      ok: false,
+      errors: [
+        {
+          row: 1,
+          field: 'csv',
+          message: 'CSV must have a header and at least one row',
+        },
+      ],
+    };
+  }
+
+  const headers = rawRows[0]!.map((h) => h.trim().toLowerCase());
+  const headerIndex = new Map(headers.map((h, idx) => [h, idx]));
+  const missingHeaders = REQUIRED_HEADERS.filter((h) => !headerIndex.has(h));
+  if (missingHeaders.length > 0) {
+    return {
+      ok: false,
+      errors: missingHeaders.map((h) => ({
+        row: 1,
+        field: h,
+        message: `Missing required column: ${h}`,
+      })),
+    };
+  }
+
+  const errors: CsvImportError[] = [];
+  const parsed: Array<{ rowNum: number; data: ParsedRow }> = [];
+  const unitBaseQtySeen = new Map<string, number>();
+
+  for (let i = 1; i < rawRows.length; i++) {
+    const raw = rawRows[i]!;
+    const rowNum = i + 1;
+    const obj: Record<string, string> = {};
+    for (const h of REQUIRED_HEADERS) {
+      const idx = headerIndex.get(h)!;
+      obj[h] = raw[idx] ?? '';
+    }
+
+    const res = CsvRowSchema.safeParse(obj);
+    if (!res.success) {
+      for (const issue of res.error.issues) {
+        errors.push({
+          row: rowNum,
+          field: issue.path.join('.') || 'row',
+          message: issue.message,
+        });
+      }
+      continue;
+    }
+
+    const unitKey = `${res.data.sku}::${res.data.unit_name}`;
+    const prevBase = unitBaseQtySeen.get(unitKey);
+    if (prevBase !== undefined && prevBase !== res.data.base_qty) {
+      errors.push({
+        row: rowNum,
+        field: 'base_qty',
+        message: `Conflicting base_qty for ${res.data.sku} (${res.data.unit_name})`,
+      });
+      continue;
+    }
+    unitBaseQtySeen.set(unitKey, res.data.base_qty);
+    parsed.push({ rowNum, data: res.data });
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const validFrom = input.validFrom ?? new Date('2026-01-01T00:00:00Z');
+  const productIdBySku = new Map<string, string>();
+  const unitIdByKey = new Map<string, string>();
+  const aliasSeen = new Set<string>();
+  const inventorySeen = new Set<string>();
+  let pricesUpserted = 0;
+
+  for (const { data } of parsed) {
+    let productId = productIdBySku.get(data.sku);
+    if (!productId) {
+      const product = await trx
+        .insertInto('products')
+        .values({
+          tenant_id: input.tenantId,
+          sku: data.sku,
+          name: data.name,
+          name_norm: normalizeVietnamese(data.name),
+          category: data.category || null,
+          active: true,
+        })
+        .onConflict((oc) =>
+          oc.columns(['tenant_id', 'sku']).doUpdateSet({
+            name: data.name,
+            name_norm: normalizeVietnamese(data.name),
+            category: data.category || null,
+            active: true,
+          }),
+        )
+        .returning(['id'])
+        .executeTakeFirstOrThrow();
+      productId = product.id;
+      productIdBySku.set(data.sku, productId);
+    }
+
+    if (!inventorySeen.has(productId)) {
+      await trx
+        .insertInto('inventory')
+        .values({
+          tenant_id: input.tenantId,
+          product_id: productId,
+          warehouse_id: input.warehouseId,
+          on_hand: data.on_hand,
+          reserved: 0,
+        })
+        .onConflict((oc) =>
+          oc.columns(['tenant_id', 'product_id', 'warehouse_id']).doUpdateSet({
+            on_hand: data.on_hand,
+          }),
+        )
+        .execute();
+      inventorySeen.add(productId);
+    }
+
+    if (data.aliases.trim().length > 0) {
+      for (const rawAlias of data.aliases.split('|')) {
+        const aliasNorm = normalizeVietnamese(rawAlias);
+        if (!isValidAlias(aliasNorm)) continue;
+        const aliasKey = `${productId}::${aliasNorm}`;
+        if (aliasSeen.has(aliasKey)) continue;
+
+        await trx
+          .insertInto('product_aliases')
+          .values({
+            tenant_id: input.tenantId,
+            product_id: productId,
+            customer_id: null,
+            alias_norm: aliasNorm,
+          })
+          .onConflict((oc) =>
+            oc
+              .columns(['tenant_id', 'alias_norm', 'product_id'])
+              .where('customer_id', 'is', null)
+              .doNothing(),
+          )
+          .execute();
+        aliasSeen.add(aliasKey);
+      }
+    }
+
+    const unitKey = `${productId}::${data.unit_name}`;
+    let unitId = unitIdByKey.get(unitKey);
+    if (!unitId) {
+      const unit = await trx
+        .insertInto('product_units')
+        .values({
+          tenant_id: input.tenantId,
+          product_id: productId,
+          unit_name: data.unit_name,
+          base_qty: data.base_qty,
+          is_default: data.is_default,
+        })
+        .onConflict((oc) =>
+          oc.columns(['tenant_id', 'product_id', 'unit_name']).doUpdateSet({
+            base_qty: data.base_qty,
+            is_default: data.is_default,
+          }),
+        )
+        .returning(['id'])
+        .executeTakeFirstOrThrow();
+      unitId = unit.id;
+      unitIdByKey.set(unitKey, unitId);
+    }
+
+    await trx
+      .insertInto('price_list')
+      .values({
+        tenant_id: input.tenantId,
+        product_unit_id: unitId,
+        tier: data.tier,
+        price_vnd: data.price_vnd,
+        valid_from: validFrom,
+      })
+      .onConflict((oc) =>
+        oc
+          .columns(['tenant_id', 'product_unit_id', 'tier', 'valid_from'])
+          .doUpdateSet({
+            price_vnd: data.price_vnd,
+          }),
+      )
+      .execute();
+    pricesUpserted += 1;
+  }
+
+  return {
+    ok: true,
+    productsUpserted: productIdBySku.size,
+    unitsUpserted: unitIdByKey.size,
+    pricesUpserted,
+    aliasesUpserted: aliasSeen.size,
+  };
+}
