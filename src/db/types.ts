@@ -1,0 +1,175 @@
+import type { ColumnType, Generated } from 'kysely';
+
+export type Timestamp = ColumnType<
+  Date,
+  Date | string | undefined,
+  Date | string
+>;
+export type JsonValue = Record<string, unknown> | unknown[];
+
+export interface TenantsTable {
+  id: Generated<string>;
+  slug: string;
+  name: string;
+  settings: ColumnType<
+    Record<string, unknown>,
+    Record<string, unknown> | undefined
+  >;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export interface WarehousesTable {
+  id: Generated<string>;
+  tenant_id: string;
+  name: string;
+  is_default: ColumnType<boolean, boolean | undefined>;
+  created_at: Timestamp;
+}
+
+export interface CustomersTable {
+  id: Generated<string>;
+  tenant_id: string;
+  name: string;
+  phone: string;
+  tier: string;
+  channel_user_id: string | null;
+  created_at: Timestamp;
+}
+
+export interface ProductsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  sku: string;
+  name: string;
+  name_norm: string;
+  category: string | null;
+  active: ColumnType<boolean, boolean | undefined>;
+  created_at: Timestamp;
+}
+
+export interface ProductAliasesTable {
+  id: Generated<string>;
+  tenant_id: string;
+  product_id: string;
+  customer_id: string | null;
+  alias_norm: string;
+  created_at: Timestamp;
+}
+
+export interface ProductUnitsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  product_id: string;
+  unit_name: string;
+  base_qty: number;
+  is_default: ColumnType<boolean, boolean | undefined>;
+}
+
+export interface PriceListTable {
+  tenant_id: string;
+  product_unit_id: string;
+  tier: string;
+  price_vnd: number;
+  valid_from: Timestamp;
+}
+
+export interface InventoryTable {
+  tenant_id: string;
+  product_id: string;
+  warehouse_id: string;
+  on_hand: number;
+  reserved: number;
+}
+
+export interface ConversationsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  customer_id: string;
+  state: ColumnType<string, string | undefined>;
+  bot_paused: ColumnType<boolean, boolean | undefined>;
+  last_processed_seq: ColumnType<number, number | undefined>;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export interface MessagesTable {
+  id: Generated<string>;
+  tenant_id: string;
+  conversation_id: string;
+  seq: Generated<number>;
+  channel: string;
+  channel_message_id: string;
+  direction: string;
+  text: string;
+  created_at: Timestamp;
+}
+
+export interface OrdersTable {
+  id: Generated<string>;
+  tenant_id: string;
+  conversation_id: string;
+  customer_id: string;
+  status: string;
+  total_vnd: ColumnType<number, number | undefined>;
+  idempotency_key: string;
+  version: ColumnType<number, number | undefined>;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export interface OrderLinesTable {
+  tenant_id: string;
+  order_id: string;
+  line_no: number;
+  raw_text: string;
+  product_unit_id: string | null;
+  qty: number | null;
+  unit_price_vnd: number | null;
+  match_status: string;
+  match_score: number | null;
+  candidates: ColumnType<
+    unknown[] | null,
+    string | unknown[] | null | undefined
+  >;
+}
+
+export interface StockReservationsTable {
+  tenant_id: string;
+  order_id: string;
+  product_id: string;
+  warehouse_id: string;
+  qty: number;
+  created_at: Timestamp;
+  released_at: ColumnType<Date | null, Date | string | null | undefined>;
+}
+
+export interface AuditEventsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  order_id: string | null;
+  actor: string;
+  type: string;
+  payload: ColumnType<
+    Record<string, unknown>,
+    Record<string, unknown> | undefined
+  >;
+  created_at: Timestamp;
+}
+
+export interface Database {
+  tenants: TenantsTable;
+  warehouses: WarehousesTable;
+  customers: CustomersTable;
+  products: ProductsTable;
+  product_aliases: ProductAliasesTable;
+  product_units: ProductUnitsTable;
+  price_list: PriceListTable;
+  inventory: InventoryTable;
+  conversations: ConversationsTable;
+  messages: MessagesTable;
+  orders: OrdersTable;
+  order_lines: OrderLinesTable;
+  stock_reservations: StockReservationsTable;
+  audit_events: AuditEventsTable;
+}

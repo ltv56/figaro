@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-figaro_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-figaro_owner_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-figaro}
+    ports:
+      - '${POSTGRES_PORT:-5432}:5432'
+    volumes:
+      - figaro_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${POSTGRES_USER:-figaro_owner} -d ${POSTGRES_DB:-figaro}',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  figaro_pgdata:
