@@ -26,6 +26,7 @@ const ALL_TABLES = [
   'order_lines',
   'stock_reservations',
   'audit_events',
+  'llm_calls',
 ] as const;
 
 interface SeededIds {
@@ -222,6 +223,23 @@ async function seedTenantFixture(
       actor: 'system',
       type: 'order.created',
       payload: { source: label },
+    })
+    .execute();
+
+  await ownerDb
+    .insertInto('llm_calls')
+    .values({
+      tenant_id: tenantId,
+      conversation_id: conversationId,
+      order_id: orderId,
+      purpose: 'extract',
+      model: 'deepseek-flash',
+      input_tokens: 100,
+      output_tokens: 50,
+      latency_ms: 200,
+      cost_micro_usd: 45,
+      status: 'ok',
+      error_code: null,
     })
     .execute();
 
