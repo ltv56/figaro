@@ -157,6 +157,23 @@ export interface AuditEventsTable {
   created_at: Timestamp;
 }
 
+export interface LlmCallsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  conversation_id: string | null;
+  order_id: string | null;
+  purpose: string;
+  model: string;
+  input_tokens: ColumnType<number, number | undefined>;
+  cache_hit_tokens: ColumnType<number, number | undefined>;
+  output_tokens: ColumnType<number, number | undefined>;
+  latency_ms: ColumnType<number, number | undefined>;
+  cost_micro_usd: ColumnType<number, number | undefined>;
+  status: string;
+  error_code: string | null;
+  created_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -172,4 +189,5 @@ export interface Database {
   order_lines: OrderLinesTable;
   stock_reservations: StockReservationsTable;
   audit_events: AuditEventsTable;
+  llm_calls: LlmCallsTable;
 }
