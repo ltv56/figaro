@@ -6,6 +6,11 @@ import {
 import type pg from 'pg';
 import type { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import type {
+  LlmJsonCallRequest,
+  LlmJsonCallResponse,
+  LlmProvider,
+} from '../src/agent/llm-provider.js';
 import { ingestInboundMessage } from '../src/conversation/ingest.js';
 import {
   bootstrapPgBossOwner,
@@ -13,10 +18,49 @@ import {
   PROCESS_TURN_QUEUE,
   type ProcessTurnPayload,
 } from '../src/conversation/queue.js';
+import { processConversationTurn } from '../src/conversation/worker.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
+import { OrderConflictError } from '../src/orders/state-machine.js';
+
+function createDeferred<T = void>() {
+  let resolve!: (val: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeControlledProvider(
+  fn: (req: LlmJsonCallRequest, callNo: number) => unknown,
+): LlmProvider & { callCount: number } {
+  let callCount = 0;
+  return {
+    model: 'fake-model',
+    get callCount() {
+      return callCount;
+    },
+    async callStructured(
+      req: LlmJsonCallRequest,
+    ): Promise<LlmJsonCallResponse> {
+      callCount += 1;
+      const rawArguments = await fn(req, callCount);
+      return {
+        model: 'fake-model',
+        rawArguments,
+        inputTokens: 100,
+        cacheHitTokens: 0,
+        outputTokens: 40,
+        latencyMs: 5,
+        costMicroUsd: 20,
+      };
+    },
+  };
+}
 
 describe('Conversation, pg-boss stately debounce, and draft locking', () => {
   let container: StartedPostgreSqlContainer;
@@ -102,6 +146,20 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     );
     expect(messages).toHaveLength(1);
 
+    // Process the queued job via app role (also proves figaro_app can fetch/complete pgboss jobs)
+    const provider = makeControlledProvider(() => ({
+      intent: 'order',
+      lines: [
+        {
+          raw_text: '5 bich tc den',
+          product_query: 'tc den',
+          qty: 5,
+          unit: 'bịch',
+          same_as_last_order: false,
+        },
+      ],
+    }));
+
     const jobs = await appBoss.fetch<ProcessTurnPayload>(PROCESS_TURN_QUEUE, {
       batchSize: 10,
     });
@@ -109,6 +167,297 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
       (j) => j.data.conversationId === conversationId,
     );
     expect(convJobs).toHaveLength(1);
+
+    const turnRes = await processConversationTurn(
+      tenantDb,
+      provider,
+      convJobs[0]!.data,
+    );
     await appBoss.complete(PROCESS_TURN_QUEUE, convJobs[0]!.id);
+    expect(turnRes.status).toBe('processed');
+    expect(provider.callCount).toBe(1);
+  });
+
+  test('2. two concurrent workers processing the same turn create at most one draft order', async () => {
+    const customerId = await createCustomer('0002');
+    const ing = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId,
+      channel: 'web',
+      channelMessageId: `race-${randomUUID()}`,
+      text: '3 bich tc den',
+      debounceSeconds: 60,
+    });
+
+    const provider = makeControlledProvider(() => ({
+      intent: 'order',
+      lines: [
+        {
+          raw_text: '3 bich tc den',
+          product_query: 'tc den',
+          qty: 3,
+          unit: 'bịch',
+          same_as_last_order: false,
+        },
+      ],
+    }));
+
+    const [r1, r2] = await Promise.all([
+      processConversationTurn(tenantDb, provider, {
+        tenantId,
+        conversationId: ing.conversationId,
+      }),
+      processConversationTurn(tenantDb, provider, {
+        tenantId,
+        conversationId: ing.conversationId,
+      }),
+    ]);
+
+    const processedCount = [r1, r2].filter(
+      (r) => r.status === 'processed',
+    ).length;
+    expect(processedCount).toBe(1);
+
+    const orders = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('orders')
+        .select(['id', 'total_vnd'])
+        .where('conversation_id', '=', ing.conversationId)
+        .execute(),
+    );
+    expect(orders).toHaveLength(1);
+    expect(orders[0]?.total_vnd).toBe(126_000);
+  });
+
+  test('3. new message arriving while AI is running discards stale batch and stately queue processes full batch', async () => {
+    const customerId = await createCustomer('0003');
+    const firstIng = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId,
+      channel: 'web',
+      channelMessageId: `m1-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 0,
+    });
+    const conversationId = firstIng.conversationId;
+
+    // Fetch first job so it is ACTIVE in stately queue
+    const activeJobs = await appBoss.fetch<ProcessTurnPayload>(
+      PROCESS_TURN_QUEUE,
+      { batchSize: 10 },
+    );
+    const firstJob = activeJobs.find(
+      (j) => j.data.conversationId === conversationId,
+    );
+    expect(firstJob).toBeDefined();
+
+    const aiStarted = createDeferred();
+    const allowFirstAiFinish = createDeferred();
+
+    const provider = makeControlledProvider(async (req, callNo) => {
+      const payload = JSON.parse(req.messages[1]!.content) as {
+        customer_messages: string[];
+      };
+      if (callNo === 1) {
+        aiStarted.resolve();
+        await allowFirstAiFinish.promise;
+        return {
+          intent: 'order',
+          lines: [
+            {
+              raw_text: '5 bich tc den',
+              product_query: 'tc den',
+              qty: 5,
+              unit: 'bịch',
+              same_as_last_order: false,
+            },
+          ],
+        };
+      }
+      // Second run must see BOTH messages!
+      expect(payload.customer_messages).toHaveLength(2);
+      return {
+        intent: 'order',
+        lines: [
+          {
+            raw_text: '5 bich tc den',
+            product_query: 'tc den',
+            qty: 5,
+            unit: 'bịch',
+            same_as_last_order: false,
+          },
+          {
+            raw_text: '2 hu mut dau',
+            product_query: 'mut dau',
+            qty: 2,
+            unit: 'hũ',
+            same_as_last_order: false,
+          },
+        ],
+      };
+    });
+
+    const firstTurnPromise = processConversationTurn(tenantDb, provider, {
+      tenantId,
+      conversationId,
+    });
+    await aiStarted.promise;
+
+    // Customer sends message #2 while first AI job is ACTIVE!
+    // Under stately policy, this MUST enqueue a new created job (not dropped!)
+    const secondIng = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId,
+      channel: 'web',
+      channelMessageId: `m2-${randomUUID()}`,
+      text: 'vs 2 hu mut dau',
+      debounceSeconds: 0,
+    });
+    expect(secondIng.enqueued).toBe(true);
+
+    // Let first AI finish -> Phase 3 must discard stale result
+    allowFirstAiFinish.resolve();
+    const firstTurnRes = await firstTurnPromise;
+    await appBoss.complete(PROCESS_TURN_QUEUE, firstJob!.id);
+
+    expect(firstTurnRes.status).toBe('discarded');
+    expect(firstTurnRes.reason).toBe('newer_messages_arrived');
+
+    // No draft created from partial first batch
+    const midOrders = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('orders')
+        .select(['id'])
+        .where('conversation_id', '=', conversationId)
+        .execute(),
+    );
+    expect(midOrders).toHaveLength(0);
+
+    // Now the queued stately job becomes fetchable and processes BOTH messages
+    const nextJobs = await appBoss.fetch<ProcessTurnPayload>(
+      PROCESS_TURN_QUEUE,
+      { batchSize: 10 },
+    );
+    const secondJob = nextJobs.find(
+      (j) => j.data.conversationId === conversationId,
+    );
+    expect(secondJob).toBeDefined();
+
+    const secondTurnRes = await processConversationTurn(
+      tenantDb,
+      provider,
+      secondJob!.data,
+    );
+    await appBoss.complete(PROCESS_TURN_QUEUE, secondJob!.id);
+    expect(secondTurnRes.status).toBe('processed');
+
+    const finalLines = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('order_lines')
+        .select(['line_no', 'qty'])
+        .where('order_id', '=', secondTurnRes.orderId!)
+        .execute(),
+    );
+    expect(finalLines).toHaveLength(2);
+  });
+
+  test('7. OrderConflictError is exported cleanly', () => {
+    const err = new OrderConflictError('stale');
+    expect(err.statusCode).toBe(409);
+  });
+
+  test('11. Phase 3 locks conversation with FOR NO KEY UPDATE so concurrent order lock + message insert never deadlocks', async () => {
+    const cust = await createCustomer('0012');
+    const ing1 = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: cust,
+      channel: 'web',
+      channelMessageId: `r5-1-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+    const baseProvider = makeControlledProvider(async () => ({
+      intent: 'order',
+      lines: [
+        {
+          raw_text: '5 bich tc den',
+          product_query: 'tc den',
+          qty: 5,
+          unit: 'bịch',
+          same_as_last_order: false,
+        },
+      ],
+    }));
+    const draft = await processConversationTurn(tenantDb, baseProvider, {
+      tenantId,
+      conversationId: ing1.conversationId,
+    });
+    expect(draft.status).toBe('processed');
+
+    // Second message triggers a turn that will UPDATE the existing open order in Phase 3
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: cust,
+      channel: 'web',
+      channelMessageId: `r5-2-${randomUUID()}`,
+      text: 'them 1 bich nua',
+      debounceSeconds: 60,
+    });
+
+    const orderLocked = createDeferred();
+    const aiDone = createDeferred();
+
+    // Transaction B (mirrors salesEditOrderLine): locks orders FOR UPDATE, then inserts into messages
+    // (which takes FOR KEY SHARE on conversations via FK) once worker Phase 3 is waiting on orders.
+    const txB = tenantDb.withTenant(tenantId, async (trx) => {
+      await trx
+        .selectFrom('orders')
+        .select(['id'])
+        .where('id', '=', draft.orderId!)
+        .forUpdate()
+        .executeTakeFirstOrThrow();
+      orderLocked.resolve();
+
+      await aiDone.promise;
+      // Give worker Phase 3 a brief window to lock conversations and hit the orders lock
+      await new Promise((r) => setTimeout(r, 150));
+
+      await trx
+        .insertInto('messages')
+        .values({
+          tenant_id: tenantId,
+          conversation_id: ing1.conversationId,
+          channel: 'system',
+          channel_message_id: `sales-note:${randomUUID()}`,
+          direction: 'outbound',
+          text: 'Nhân viên đang cập nhật đơn',
+        })
+        .execute();
+    });
+
+    await orderLocked.promise;
+
+    const txA = processConversationTurn(
+      tenantDb,
+      makeControlledProvider(async () => {
+        aiDone.resolve();
+        return {
+          intent: 'order',
+          lines: [
+            {
+              raw_text: '6 bich tc den',
+              product_query: 'tc den',
+              qty: 6,
+              unit: 'bịch',
+              same_as_last_order: false,
+            },
+          ],
+        };
+      }),
+      { tenantId, conversationId: ing1.conversationId },
+    );
+
+    const [resA] = await Promise.all([txA, txB]);
+    expect(resA.status).toBe('processed');
   });
 });

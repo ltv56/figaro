@@ -1,4 +1,5 @@
 import type { Transaction } from 'kysely';
+import type { TenantDb } from '../db/tenant-db.js';
 import type { Database } from '../db/types.js';
 import {
   scoreLineConfidence,
@@ -75,7 +76,8 @@ export type PipelineResult =
     };
 
 export interface RunMatchingPipelineInput {
-  trx: Transaction<Database>;
+  trx?: Transaction<Database>;
+  tenantDb?: TenantDb;
   tenantId: string;
   customerId: string;
   customerTier: string;
@@ -85,6 +87,17 @@ export interface RunMatchingPipelineInput {
   settings: TenantMatchingSettings;
   openOrderLines?: OpenOrderContextLine[];
   provider: LlmProvider;
+}
+
+async function withDb<T>(
+  input: { trx?: Transaction<Database>; tenantDb?: TenantDb; tenantId: string },
+  fn: (trx: Transaction<Database>) => Promise<T>,
+): Promise<T> {
+  if (input.trx) return fn(input.trx);
+  if (input.tenantDb) return input.tenantDb.withTenant(input.tenantId, fn);
+  throw new Error(
+    'Either trx or tenantDb must be provided to runMatchingPipeline',
+  );
 }
 
 const EXTRACT_SYSTEM_PROMPT = [
@@ -204,7 +217,8 @@ async function logLlmCall(
 }
 
 async function callAndValidateWithOneRetry<T>(input: {
-  trx: Transaction<Database>;
+  trx?: Transaction<Database>;
+  tenantDb?: TenantDb;
   tenantId: string;
   conversationId?: string;
   orderId?: string;
@@ -231,43 +245,49 @@ async function callAndValidateWithOneRetry<T>(input: {
           : err instanceof Error
             ? err.name
             : 'UNKNOWN';
-      await logLlmCall(input.trx, {
-        tenantId: input.tenantId,
-        conversationId: input.conversationId,
-        orderId: input.orderId,
-        purpose: input.request.purpose,
-        model: input.provider.model,
-        status: 'provider_error',
-        errorCode,
-        latencyMs: Date.now() - started,
-      });
+      await withDb(input, (trx) =>
+        logLlmCall(trx, {
+          tenantId: input.tenantId,
+          conversationId: input.conversationId,
+          orderId: input.orderId,
+          purpose: input.request.purpose,
+          model: input.provider.model,
+          status: 'provider_error',
+          errorCode,
+          latencyMs: Date.now() - started,
+        }),
+      );
       return { ok: false, reason: `llm_provider_error:${errorCode}` };
     }
 
     const parsed = input.parse(res.rawArguments);
     if (parsed.success) {
-      await logLlmCall(input.trx, {
+      await withDb(input, (trx) =>
+        logLlmCall(trx, {
+          tenantId: input.tenantId,
+          conversationId: input.conversationId,
+          orderId: input.orderId,
+          purpose: input.request.purpose,
+          model: input.provider.model,
+          status: 'ok',
+          response: res,
+        }),
+      );
+      return { ok: true, data: parsed.data };
+    }
+
+    await withDb(input, (trx) =>
+      logLlmCall(trx, {
         tenantId: input.tenantId,
         conversationId: input.conversationId,
         orderId: input.orderId,
         purpose: input.request.purpose,
         model: input.provider.model,
-        status: 'ok',
+        status: 'schema_error',
+        errorCode: parsed.error.slice(0, 120),
         response: res,
-      });
-      return { ok: true, data: parsed.data };
-    }
-
-    await logLlmCall(input.trx, {
-      tenantId: input.tenantId,
-      conversationId: input.conversationId,
-      orderId: input.orderId,
-      purpose: input.request.purpose,
-      model: input.provider.model,
-      status: 'schema_error',
-      errorCode: parsed.error.slice(0, 120),
-      response: res,
-    });
+      }),
+    );
 
     // Retry once on schema error with strict validation hint
     if (attempt === 0) {
@@ -298,6 +318,7 @@ export async function runMatchingPipeline(
 
   const extractedRes = await callAndValidateWithOneRetry<ExtractOrderOutput>({
     trx: input.trx,
+    tenantDb: input.tenantDb,
     tenantId: input.tenantId,
     conversationId: input.conversationId,
     orderId: input.orderId,
@@ -348,7 +369,9 @@ export async function runMatchingPipeline(
 
   const needsHistory = extracted.lines.some((l) => l.same_as_last_order);
   const lastOrderProductIds = needsHistory
-    ? await getLastOrderProductIds(input.trx, { customerId: input.customerId })
+    ? await withDb(input, (trx) =>
+        getLastOrderProductIds(trx, { customerId: input.customerId }),
+      )
     : new Set<string>();
 
   // Search candidates per line and identify lines needing Call 2
@@ -363,13 +386,15 @@ export async function runMatchingPipeline(
   for (let i = 0; i < extracted.lines.length; i++) {
     const line = extracted.lines[i]!;
     const lineNo = i + 1;
-    let candidates = await searchProducts(input.trx, {
-      tenantId: input.tenantId,
-      customerId: input.customerId,
-      query: line.product_query,
-      abbreviations: input.settings.abbreviations,
-      limit: 10,
-    });
+    let candidates = await withDb(input, (trx) =>
+      searchProducts(trx, {
+        tenantId: input.tenantId,
+        customerId: input.customerId,
+        query: line.product_query,
+        abbreviations: input.settings.abbreviations,
+        limit: 10,
+      }),
+    );
 
     // Bring last-order products to top on ties when customer said "như lần trước"
     if (line.same_as_last_order && lastOrderProductIds.size > 0) {
@@ -436,6 +461,7 @@ export async function runMatchingPipeline(
     const selectSchema = buildSelectCandidatesSchema(allowedIdsByLineNo);
     const selectedRes = await callAndValidateWithOneRetry({
       trx: input.trx,
+      tenantDb: input.tenantDb,
       tenantId: input.tenantId,
       conversationId: input.conversationId,
       orderId: input.orderId,
@@ -503,10 +529,13 @@ export async function runMatchingPipeline(
       scored.resolvedUnit &&
       ctx.line.qty !== null
     ) {
-      unitPriceVnd = await lookupUnitPriceVnd(input.trx, {
-        productUnitId: scored.resolvedUnit.id,
-        tier: input.customerTier,
-      });
+      const unitId = scored.resolvedUnit.id;
+      unitPriceVnd = await withDb(input, (trx) =>
+        lookupUnitPriceVnd(trx, {
+          productUnitId: unitId,
+          tier: input.customerTier,
+        }),
+      );
       if (unitPriceVnd === null) {
         return {
           outcome: 'handoff_sales',
