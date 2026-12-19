@@ -8,6 +8,7 @@ import {
 } from '../agent/pipeline.js';
 import type { TenantDb } from '../db/tenant-db.js';
 import {
+  OrderNotFoundError,
   transitionOrderStatus,
   type OrderStatus,
 } from '../orders/state-machine.js';
@@ -469,6 +470,52 @@ export async function processConversationTurn(
       status: 'processed',
       orderId,
       orderVersion,
+    };
+  });
+}
+
+export async function customerConfirmOrder(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    orderId: string;
+    expectedVersion: number;
+    customerId: string;
+  },
+): Promise<{ id: string; status: string; version: number; totalVnd: number }> {
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    const existing = await trx
+      .selectFrom('orders')
+      .select(['id', 'customer_id'])
+      .where('id', '=', input.orderId)
+      .executeTakeFirst();
+    if (!existing || existing.customer_id !== input.customerId) {
+      throw new OrderNotFoundError(`Order ${input.orderId} not found`);
+    }
+
+    const updated = await transitionOrderStatus(trx, {
+      orderId: input.orderId,
+      from: 'awaiting_customer',
+      to: 'awaiting_review',
+      expectedVersion: input.expectedVersion,
+    });
+
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: updated.id,
+        actor: 'customer',
+        type: 'order.customer_confirmed',
+        payload: { version: updated.version, totalVnd: updated.total_vnd },
+      })
+      .execute();
+
+    return {
+      id: updated.id,
+      status: updated.status,
+      version: updated.version,
+      totalVnd: updated.total_vnd,
     };
   });
 }

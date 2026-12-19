@@ -18,7 +18,10 @@ import {
   PROCESS_TURN_QUEUE,
   type ProcessTurnPayload,
 } from '../src/conversation/queue.js';
-import { processConversationTurn } from '../src/conversation/worker.js';
+import {
+  customerConfirmOrder,
+  processConversationTurn,
+} from '../src/conversation/worker.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
@@ -359,6 +362,92 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
         .execute(),
     );
     expect(finalLines).toHaveLength(2);
+  });
+
+  test('5. customer editing draft increments version; confirming with old version returns 409 with latest draft', async () => {
+    const customerId = await createCustomer('0005');
+    const ing1 = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId,
+      channel: 'web',
+      channelMessageId: `v1-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+
+    const providerV1 = makeControlledProvider(() => ({
+      intent: 'order',
+      lines: [
+        {
+          raw_text: '5 bich tc den',
+          product_query: 'tc den',
+          qty: 5,
+          unit: 'bịch',
+          same_as_last_order: false,
+        },
+      ],
+    }));
+
+    const turn1 = await processConversationTurn(tenantDb, providerV1, {
+      tenantId,
+      conversationId: ing1.conversationId,
+    });
+    expect(turn1.status).toBe('processed');
+    expect(turn1.orderVersion).toBe(1);
+
+    // Customer sends edit while awaiting_customer -> updates same order to version 2
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId,
+      channel: 'web',
+      channelMessageId: `v2-${randomUUID()}`,
+      text: 'doi thanh 8 bich tc den nha',
+      debounceSeconds: 60,
+    });
+
+    const providerV2 = makeControlledProvider(() => ({
+      intent: 'order',
+      lines: [
+        {
+          raw_text: '8 bich tc den',
+          product_query: 'tc den',
+          qty: 8,
+          unit: 'bịch',
+          same_as_last_order: false,
+        },
+      ],
+    }));
+
+    const turn2 = await processConversationTurn(tenantDb, providerV2, {
+      tenantId,
+      conversationId: ing1.conversationId,
+    });
+    expect(turn2.status).toBe('processed');
+    expect(turn2.orderId).toBe(turn1.orderId);
+    expect(turn2.orderVersion).toBe(2);
+
+    // Confirming with stale version 1 -> 409 Conflict carrying latest version 2
+    await expect(
+      customerConfirmOrder(tenantDb, {
+        tenantId,
+        orderId: turn1.orderId!,
+        expectedVersion: 1,
+        customerId,
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      latestOrder: expect.objectContaining({ version: 2, totalVnd: 336_000 }),
+    });
+
+    // Confirming with current version 2 succeeds -> awaiting_review (version 3)
+    const confirmed = await customerConfirmOrder(tenantDb, {
+      tenantId,
+      orderId: turn1.orderId!,
+      expectedVersion: 2,
+      customerId,
+    });
+    expect(confirmed.status).toBe('awaiting_review');
+    expect(confirmed.version).toBe(3);
   });
 
   test('7. OrderConflictError is exported cleanly', () => {

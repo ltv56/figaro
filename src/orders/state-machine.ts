@@ -10,6 +10,14 @@ export type OrderStatus =
   | 'rejected'
   | 'cancelled';
 
+export class OrderNotFoundError extends Error {
+  public readonly statusCode = 404;
+  constructor(message: string) {
+    super(message);
+    this.name = 'OrderNotFoundError';
+  }
+}
+
 export class OrderConflictError extends Error {
   public readonly statusCode = 409;
   constructor(
