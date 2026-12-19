@@ -12,7 +12,9 @@ import {
   lookupUnitPriceVnd,
 } from '../orders/pricing.js';
 import {
+  isTransientLlmError,
   LlmHttpError,
+  TransientLlmError,
   type LlmJsonCallRequest,
   type LlmJsonCallResponse,
   type LlmProvider,
@@ -257,6 +259,10 @@ async function callAndValidateWithOneRetry<T>(input: {
           latencyMs: Date.now() - started,
         }),
       );
+      // Transient failures (429/5xx/timeout) propagate so pg-boss retries and DLQ escalates after exhaustion
+      if (isTransientLlmError(err)) {
+        throw new TransientLlmError(errorCode, err);
+      }
       return { ok: false, reason: `llm_provider_error:${errorCode}` };
     }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { sql } from 'kysely';
 import type { LlmProvider } from '../agent/llm-provider.js';
 import {
@@ -472,6 +473,49 @@ export async function processConversationTurn(
       orderId,
       orderVersion,
     };
+  });
+}
+
+export async function handleProcessTurnDeadLetter(
+  tenantDb: TenantDb,
+  input: { tenantId: string; conversationId: string; reason?: string },
+): Promise<void> {
+  await tenantDb.withTenant(input.tenantId, async (trx) => {
+    await trx
+      .updateTable('conversations')
+      .set({
+        bot_paused: true,
+        state: 'handoff_sales',
+        updated_at: new Date(),
+      })
+      .where('id', '=', input.conversationId)
+      .execute();
+
+    await trx
+      .insertInto('messages')
+      .values({
+        tenant_id: input.tenantId,
+        conversation_id: input.conversationId,
+        channel: 'system',
+        channel_message_id: `bot-dlq:${input.conversationId}:${randomUUID()}`,
+        direction: 'outbound',
+        text: 'Dạ hệ thống đang bận, em đã chuyển tin nhắn cho nhân viên sale hỗ trợ anh/chị trực tiếp ạ.',
+      })
+      .execute();
+
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: null,
+        actor: 'system',
+        type: 'conversation.dlq_handoff',
+        payload: {
+          conversationId: input.conversationId,
+          reason: input.reason ?? 'retries_exhausted',
+        },
+      })
+      .execute();
   });
 }
 

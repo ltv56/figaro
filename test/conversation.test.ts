@@ -6,20 +6,24 @@ import {
 import type pg from 'pg';
 import type { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import type {
-  LlmJsonCallRequest,
-  LlmJsonCallResponse,
-  LlmProvider,
+import {
+  LlmHttpError,
+  TransientLlmError,
+  type LlmJsonCallRequest,
+  type LlmJsonCallResponse,
+  type LlmProvider,
 } from '../src/agent/llm-provider.js';
 import { ingestInboundMessage } from '../src/conversation/ingest.js';
 import {
   bootstrapPgBossOwner,
   createAppBoss,
+  PROCESS_TURN_DLQ,
   PROCESS_TURN_QUEUE,
   type ProcessTurnPayload,
 } from '../src/conversation/queue.js';
 import {
   customerConfirmOrder,
+  handleProcessTurnDeadLetter,
   processConversationTurn,
   setConversationBotPaused,
 } from '../src/conversation/worker.js';
@@ -97,6 +101,7 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     await bootstrapPgBossOwner(container.getConnectionUri(), ownerPool, {
       retryLimit: 1,
       retryDelay: 0,
+      retryBackoff: false,
       expireInSeconds: 60,
     });
 
@@ -510,6 +515,61 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     expect(confirmed.version).toBe(3);
   });
 
+  test('6. dead-letter handler pauses bot and hands conversation off to sales when retries exhaust', async () => {
+    const customerId = await createCustomer('0006');
+    const ing = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId,
+      channel: 'web',
+      channelMessageId: `dlq-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 0,
+    });
+
+    const jobs = await appBoss.fetch<ProcessTurnPayload>(PROCESS_TURN_QUEUE, {
+      batchSize: 10,
+    });
+    const job = jobs.find((j) => j.data.conversationId === ing.conversationId);
+    expect(job).toBeDefined();
+
+    // Exhaust retries (retryLimit = 1 -> 2 failures move job to DLQ)
+    await appBoss.fail(PROCESS_TURN_QUEUE, job!.id, { error: 'boom-1' });
+    const retryJobs = await appBoss.fetch<ProcessTurnPayload>(
+      PROCESS_TURN_QUEUE,
+      { batchSize: 10 },
+    );
+    const retryJob = retryJobs.find(
+      (j) => j.data.conversationId === ing.conversationId,
+    );
+    expect(retryJob).toBeDefined();
+    await appBoss.fail(PROCESS_TURN_QUEUE, retryJob!.id, { error: 'boom-2' });
+
+    const dlqJobs = await appBoss.fetch<ProcessTurnPayload>(PROCESS_TURN_DLQ, {
+      batchSize: 10,
+    });
+    const dlqJob = dlqJobs.find(
+      (j) => j.data.conversationId === ing.conversationId,
+    );
+    expect(dlqJob).toBeDefined();
+
+    await handleProcessTurnDeadLetter(tenantDb, {
+      tenantId: dlqJob!.data.tenantId,
+      conversationId: dlqJob!.data.conversationId,
+      reason: 'retries_exhausted',
+    });
+    await appBoss.complete(PROCESS_TURN_DLQ, dlqJob!.id);
+
+    const conv = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('conversations')
+        .select(['bot_paused', 'state'])
+        .where('id', '=', ing.conversationId)
+        .executeTakeFirstOrThrow(),
+    );
+    expect(conv.bot_paused).toBe(true);
+    expect(conv.state).toBe('handoff_sales');
+  });
+
   test('7. OrderConflictError is exported cleanly', () => {
     const err = new OrderConflictError('stale');
     expect(err.statusCode).toBe(409);
@@ -576,6 +636,64 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     );
     expect(seenAfterRelease).toContain('5 bich tc den');
     expect(seenAfterRelease).not.toContain('SALES HANDLED');
+  });
+
+  test('10. transient LLM outage (503) throws for pg-boss retry without pausing bot; 400 still hands off to sales', async () => {
+    const custRetry = await createCustomer('0011');
+    const ing = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custRetry,
+      channel: 'web',
+      channelMessageId: `llm503-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+
+    const outageProvider: LlmProvider = {
+      model: 'fake-model',
+      async callStructured() {
+        throw new LlmHttpError(503, 'service unavailable');
+      },
+    };
+
+    await expect(
+      processConversationTurn(tenantDb, outageProvider, {
+        tenantId,
+        conversationId: ing.conversationId,
+      }),
+    ).rejects.toBeInstanceOf(TransientLlmError);
+
+    const convAfter503 = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('conversations')
+        .select(['bot_paused'])
+        .where('id', '=', ing.conversationId)
+        .executeTakeFirstOrThrow(),
+    );
+    expect(convAfter503.bot_paused).toBe(false);
+
+    // Non-retryable 400 still hands off to sales immediately
+    const badReqProvider: LlmProvider = {
+      model: 'fake-model',
+      async callStructured() {
+        throw new LlmHttpError(400, 'bad request');
+      },
+    };
+    const res400 = await processConversationTurn(tenantDb, badReqProvider, {
+      tenantId,
+      conversationId: ing.conversationId,
+    });
+    expect(res400.status).toBe('processed');
+
+    const convAfter400 = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('conversations')
+        .select(['bot_paused', 'state'])
+        .where('id', '=', ing.conversationId)
+        .executeTakeFirstOrThrow(),
+    );
+    expect(convAfter400.bot_paused).toBe(true);
+    expect(convAfter400.state).toBe('handoff_sales');
   });
 
   test('11. Phase 3 locks conversation with FOR NO KEY UPDATE so concurrent order lock + message insert never deadlocks', async () => {

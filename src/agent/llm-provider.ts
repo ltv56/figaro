@@ -41,6 +41,31 @@ export class LlmHttpError extends Error {
   }
 }
 
+export class TransientLlmError extends Error {
+  constructor(
+    public readonly errorCode: string,
+    cause?: unknown,
+  ) {
+    super(`Transient LLM error (${errorCode})`, { cause });
+    this.name = 'TransientLlmError';
+  }
+}
+
+export function isTransientLlmError(err: unknown): boolean {
+  if (err instanceof TransientLlmError) return true;
+  if (err instanceof LlmHttpError) {
+    return err.statusCode === 429 || err.statusCode >= 500;
+  }
+  if (err instanceof Error) {
+    return (
+      err.name === 'TimeoutError' ||
+      err.name === 'AbortError' ||
+      err.name === 'TypeError'
+    );
+  }
+  return false;
+}
+
 // Per-1M-token USD rates from api-docs.deepseek.com (off-peak/peak average conservative estimate)
 const MODEL_RATES_PER_M: Record<
   string,
@@ -94,18 +119,11 @@ interface OpenAiChatResponse {
 }
 
 function isRetryableError(err: unknown): boolean {
-  if (err instanceof LlmHttpError) {
-    return err.statusCode === 429 || err.statusCode >= 500;
-  }
-  if (err instanceof Error) {
-    return (
-      err.name === 'TimeoutError' ||
-      err.name === 'AbortError' ||
-      err.name === 'TypeError'
-    );
-  }
-  return false;
+  return isTransientLlmError(err);
 }
+
+export const DEFAULT_LLM_TIMEOUT_MS = 20_000;
+export const DEFAULT_LLM_MAX_RETRIES = 2;
 
 export class DeepSeekProvider implements LlmProvider {
   public readonly model: string;
@@ -124,8 +142,8 @@ export class DeepSeekProvider implements LlmProvider {
       '',
     );
     this.model = config.model ?? 'deepseek-flash';
-    this.defaultTimeoutMs = config.timeoutMs ?? 20_000;
-    this.maxRetries = config.maxRetries ?? 2;
+    this.defaultTimeoutMs = config.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
+    this.maxRetries = config.maxRetries ?? DEFAULT_LLM_MAX_RETRIES;
   }
 
   async callStructured(req: LlmJsonCallRequest): Promise<LlmJsonCallResponse> {
