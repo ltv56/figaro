@@ -6,6 +6,7 @@ import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { Kysely, PostgresDialect } from 'kysely';
 import {
   createDeepSeekProviderFromEnv,
+  TransientLlmError,
   type LlmProvider,
 } from '../agent/llm-provider.js';
 import {
@@ -175,17 +176,26 @@ export async function runPipelineEval(options: {
 
       for (const c of cases) {
         const started = Date.now();
-        const res = await tenantDb.withTenant(tenantId, (trx) =>
-          runMatchingPipeline({
-            trx,
-            tenantId,
-            customerId,
-            customerTier: 'wholesale',
-            messages: c.messages,
-            settings: options.settings,
-            provider: options.provider,
-          }),
-        );
+        let res;
+        try {
+          res = await tenantDb.withTenant(tenantId, (trx) =>
+            runMatchingPipeline({
+              trx,
+              tenantId,
+              customerId,
+              customerTier: 'wholesale',
+              messages: c.messages,
+              settings: options.settings,
+              provider: options.provider,
+            }),
+          );
+        } catch (err) {
+          if (err instanceof TransientLlmError) {
+            unmeasuredCases += 1;
+            continue;
+          }
+          throw err;
+        }
         latencies.push(Date.now() - started);
 
         if (
