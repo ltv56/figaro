@@ -8,6 +8,7 @@ import {
 } from '../agent/pipeline.js';
 import type { TenantDb } from '../db/tenant-db.js';
 import {
+  advanceConversationLastProcessedSeq,
   OrderNotFoundError,
   transitionOrderStatus,
   type OrderStatus,
@@ -517,5 +518,45 @@ export async function customerConfirmOrder(
       version: updated.version,
       totalVnd: updated.total_vnd,
     };
+  });
+}
+
+export async function setConversationBotPaused(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    conversationId: string;
+    paused: boolean;
+    actor: string;
+  },
+): Promise<void> {
+  await tenantDb.withTenant(input.tenantId, async (trx) => {
+    await trx
+      .updateTable('conversations')
+      .set({
+        bot_paused: input.paused,
+        updated_at: new Date(),
+      })
+      .where('id', '=', input.conversationId)
+      .execute();
+
+    // Advance seq watermark on release so messages handled by sales during takeover are not re-ordered by bot
+    if (!input.paused) {
+      await advanceConversationLastProcessedSeq(trx, input.conversationId);
+    }
+
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: null,
+        actor: input.actor,
+        type: input.paused ? 'conversation.takeover' : 'conversation.release',
+        payload: {
+          conversationId: input.conversationId,
+          botPaused: input.paused,
+        },
+      })
+      .execute();
   });
 }

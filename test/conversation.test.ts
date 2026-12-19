@@ -21,6 +21,7 @@ import {
 import {
   customerConfirmOrder,
   processConversationTurn,
+  setConversationBotPaused,
 } from '../src/conversation/worker.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
@@ -364,6 +365,65 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     expect(finalLines).toHaveLength(2);
   });
 
+  test('4. salesperson takeover while AI is running silences the bot completely', async () => {
+    const customerId = await createCustomer('0004');
+    const ing = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId,
+      channel: 'web',
+      channelMessageId: `tk-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+
+    const aiStarted = createDeferred();
+    const allowFinish = createDeferred();
+    const provider = makeControlledProvider(async () => {
+      aiStarted.resolve();
+      await allowFinish.promise;
+      return {
+        intent: 'order',
+        lines: [
+          {
+            raw_text: '5 bich tc den',
+            product_query: 'tc den',
+            qty: 5,
+            unit: 'bịch',
+            same_as_last_order: false,
+          },
+        ],
+      };
+    });
+
+    const turnPromise = processConversationTurn(tenantDb, provider, {
+      tenantId,
+      conversationId: ing.conversationId,
+    });
+    await aiStarted.promise;
+
+    await setConversationBotPaused(tenantDb, {
+      tenantId,
+      conversationId: ing.conversationId,
+      paused: true,
+      actor: 'sales:linh',
+    });
+
+    allowFinish.resolve();
+    const turnRes = await turnPromise;
+    expect(turnRes.status).toBe('discarded');
+    expect(turnRes.reason).toBe('bot_paused');
+
+    const outbound = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('messages')
+        .select(['id'])
+        .where('conversation_id', '=', ing.conversationId)
+        .where('direction', '=', 'outbound')
+        .execute(),
+    );
+    expect(outbound).toHaveLength(0);
+  });
+
   test('5. customer editing draft increments version; confirming with old version returns 409 with latest draft', async () => {
     const customerId = await createCustomer('0005');
     const ing1 = await ingestInboundMessage(tenantDb, appBoss, {
@@ -453,6 +513,69 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
   test('7. OrderConflictError is exported cleanly', () => {
     const err = new OrderConflictError('stale');
     expect(err.statusCode).toBe(409);
+  });
+
+  test('8. messages sent during takeover are not re-processed after release', async () => {
+    const custA = await createCustomer('0008');
+    const first = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custA,
+      channel: 'web',
+      channelMessageId: `rel-1-${randomUUID()}`,
+      text: 'chao shop',
+      debounceSeconds: 60,
+    });
+    await setConversationBotPaused(tenantDb, {
+      tenantId,
+      conversationId: first.conversationId,
+      paused: true,
+      actor: 'sales:linh',
+    });
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custA,
+      channel: 'web',
+      channelMessageId: `rel-2-${randomUUID()}`,
+      text: 'SALES HANDLED 20 thung',
+      debounceSeconds: 60,
+    });
+    await setConversationBotPaused(tenantDb, {
+      tenantId,
+      conversationId: first.conversationId,
+      paused: false,
+      actor: 'sales:linh',
+    });
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custA,
+      channel: 'web',
+      channelMessageId: `rel-3-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+
+    let seenAfterRelease = '';
+    await processConversationTurn(
+      tenantDb,
+      makeControlledProvider((req) => {
+        seenAfterRelease += JSON.stringify(req.messages);
+        return {
+          intent: 'order',
+          lines: [
+            {
+              raw_text: '5 bich tc den',
+              product_query: 'tc den',
+              qty: 5,
+              unit: 'bịch',
+              same_as_last_order: false,
+            },
+          ],
+        };
+      }),
+      { tenantId, conversationId: first.conversationId },
+    );
+    expect(seenAfterRelease).toContain('5 bich tc den');
+    expect(seenAfterRelease).not.toContain('SALES HANDLED');
   });
 
   test('11. Phase 3 locks conversation with FOR NO KEY UPDATE so concurrent order lock + message insert never deadlocks', async () => {

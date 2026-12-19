@@ -1,4 +1,4 @@
-import type { Transaction } from 'kysely';
+import { sql, type Transaction } from 'kysely';
 import type { Database } from '../db/types.js';
 
 export type OrderStatus =
@@ -69,7 +69,13 @@ export async function transitionOrderStatus(
     totalVnd?: number;
     idempotencyKey?: string;
   },
-): Promise<{ id: string; status: string; version: number; total_vnd: number }> {
+): Promise<{
+  id: string;
+  conversation_id: string;
+  status: string;
+  version: number;
+  total_vnd: number;
+}> {
   if (!isAllowedTransition(input.from, input.to)) {
     throw new OrderConflictError(
       `Transition ${input.from} -> ${input.to} is not allowed`,
@@ -95,7 +101,7 @@ export async function transitionOrderStatus(
   }
 
   const updated = await query
-    .returning(['id', 'status', 'version', 'total_vnd'])
+    .returning(['id', 'conversation_id', 'status', 'version', 'total_vnd'])
     .executeTakeFirst();
 
   if (updated) {
@@ -121,4 +127,27 @@ export async function transitionOrderStatus(
         }
       : undefined,
   );
+}
+
+export async function advanceConversationLastProcessedSeq(
+  trx: Transaction<Database>,
+  conversationId: string,
+): Promise<void> {
+  await sql`
+    UPDATE conversations
+    SET last_processed_seq = GREATEST(
+      last_processed_seq,
+      COALESCE(
+        (
+          SELECT MAX(seq)
+          FROM messages
+          WHERE conversation_id = ${conversationId}::uuid
+            AND direction = 'inbound'
+        ),
+        0
+      )
+    ),
+    updated_at = now()
+    WHERE id = ${conversationId}::uuid
+  `.execute(trx);
 }
