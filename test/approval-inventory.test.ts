@@ -6,16 +6,19 @@ import {
 import { sql } from 'kysely';
 import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { customerConfirmOrder } from '../src/conversation/worker.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
+import { searchProducts } from '../src/matching/search.js';
 import {
   approveOrder,
   IdempotencyKeyMismatchError,
   InsufficientStockError,
 } from '../src/orders/approve.js';
 import { cancelOrder } from '../src/orders/cancel.js';
+import { salesEditOrderLine } from '../src/orders/sales-actions.js';
 import { OrderConflictError } from '../src/orders/state-machine.js';
 
 describe('Order approval, inventory reservation, cancel, and concurrency invariants', () => {
@@ -110,6 +113,7 @@ describe('Order approval, inventory reservation, cancel, and concurrency invaria
       qty: number;
       unitPriceVnd: number;
       rawText?: string;
+      productQuery?: string;
     }>,
     status: 'awaiting_review' | 'awaiting_customer' = 'awaiting_review',
   ): Promise<{ orderId: string; version: number; conversationId: string }> {
@@ -153,6 +157,7 @@ describe('Order approval, inventory reservation, cancel, and concurrency invaria
             order_id: order.id,
             line_no: i + 1,
             raw_text: l.rawText ?? `line ${i + 1}`,
+            product_query: l.productQuery ?? null,
             product_unit_id: l.productUnitId,
             qty: l.qty,
             unit_price_vnd: l.unitPriceVnd,
@@ -608,5 +613,95 @@ describe('Order approval, inventory reservation, cancel, and concurrency invaria
     });
     expect(invariant.reserved).toBe(15);
     expect(invariant.reserved).toBe(invariant.unreleasedSum);
+  });
+
+  test('7. sales editing line sends order back to awaiting_customer, blocks immediate approve (409), learns customer alias, then approves after re-confirm (200)', async () => {
+    const prodA = await createTestProduct('EDIT-A', 50, [
+      { name: 'chai', baseQty: 1, price: 80_000 },
+    ]);
+    const prodB = await createTestProduct('EDIT-B', 50, [
+      { name: 'chai', baseQty: 1, price: 95_000 },
+    ]);
+    const custId = await createCustomer('1000007');
+
+    const draft = await createOrderReadyForReview(
+      custId,
+      [
+        {
+          productUnitId: prodA.unitIds['chai']!,
+          qty: 2,
+          unitPriceVnd: 80_000,
+          rawText: 'lấy em 2 chai siro đặc biệt nha',
+          productQuery: 'siro dac biet',
+        },
+      ],
+      'awaiting_customer',
+    );
+
+    // Customer confirms -> awaiting_review (version 2)
+    const custConfirmed = await customerConfirmOrder(tenantDb, {
+      tenantId,
+      orderId: draft.orderId,
+      expectedVersion: draft.version,
+      customerId: custId,
+    });
+    expect(custConfirmed.status).toBe('awaiting_review');
+
+    // Sales edits line to prodB -> status returns to awaiting_customer (version 3), price recomputed on server
+    const edited = await salesEditOrderLine(tenantDb, {
+      tenantId,
+      orderId: draft.orderId,
+      lineNo: 1,
+      expectedVersion: custConfirmed.version,
+      productId: prodB.productId,
+      productUnitId: prodB.unitIds['chai']!,
+      qty: 3,
+      actor: 'sales:linh',
+    });
+    expect(edited.status).toBe('awaiting_customer');
+    expect(edited.version).toBe(3);
+    expect(edited.totalVnd).toBe(285_000);
+    expect(edited.aliasLearned).toBe(true);
+
+    // Immediate sales approve must fail with 409 because customer hasn't re-confirmed!
+    await expect(
+      approveOrder(tenantDb, {
+        tenantId,
+        orderId: draft.orderId,
+        expectedVersion: edited.version,
+        idempotencyKey: `early-${randomUUID()}`,
+        actor: 'sales:linh',
+      }),
+    ).rejects.toBeInstanceOf(OrderConflictError);
+
+    // Customer re-confirms version 3 -> awaiting_review (version 4)
+    const reConfirmed = await customerConfirmOrder(tenantDb, {
+      tenantId,
+      orderId: draft.orderId,
+      expectedVersion: edited.version,
+      customerId: custId,
+    });
+    expect(reConfirmed.status).toBe('awaiting_review');
+
+    // Now sales approve succeeds (200)
+    const approved = await approveOrder(tenantDb, {
+      tenantId,
+      orderId: draft.orderId,
+      expectedVersion: reConfirmed.version,
+      idempotencyKey: `ok-${randomUUID()}`,
+      actor: 'sales:linh',
+    });
+    expect(approved.status).toBe('confirmed');
+
+    // Verify customer alias was learned for THIS customer
+    const found = await tenantDb.withTenant(tenantId, (trx) =>
+      searchProducts(trx, {
+        tenantId,
+        customerId: custId,
+        query: 'siro dac biet',
+      }),
+    );
+    expect(found[0]?.productId).toBe(prodB.productId);
+    expect(found[0]?.aliasMatchType).toBe('customer_exact');
   });
 });

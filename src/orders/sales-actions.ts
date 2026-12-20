@@ -1,0 +1,217 @@
+import { randomUUID } from 'node:crypto';
+import type { TenantDb } from '../db/tenant-db.js';
+import { recordCustomerAlias } from '../matching/search.js';
+import { lookupUnitPriceVnd } from './pricing.js';
+import {
+  OrderConflictError,
+  transitionOrderStatus,
+  type OrderStatus,
+} from './state-machine.js';
+
+export class InvalidOrderEditError extends Error {
+  public readonly statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidOrderEditError';
+  }
+}
+
+export interface SalesEditLineInput {
+  tenantId: string;
+  orderId: string;
+  lineNo: number;
+  expectedVersion: number;
+  productId: string;
+  productUnitId: string;
+  qty: number;
+  actor: string;
+}
+
+export interface SalesEditLineResult {
+  orderId: string;
+  status: 'awaiting_customer';
+  version: number;
+  totalVnd: number;
+  aliasLearned: boolean;
+}
+
+export async function salesEditOrderLine(
+  tenantDb: TenantDb,
+  input: SalesEditLineInput,
+): Promise<SalesEditLineResult> {
+  if (!Number.isInteger(input.qty) || input.qty <= 0) {
+    throw new InvalidOrderEditError('qty must be a positive integer');
+  }
+
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    const order = await trx
+      .selectFrom('orders')
+      .select(['id', 'conversation_id', 'customer_id', 'status', 'version'])
+      .where('id', '=', input.orderId)
+      .executeTakeFirst();
+
+    if (!order) {
+      throw new OrderConflictError(`Order ${input.orderId} not found`);
+    }
+
+    const fromStatus = order.status as OrderStatus;
+    if (
+      fromStatus !== 'awaiting_review' &&
+      fromStatus !== 'awaiting_customer'
+    ) {
+      throw new OrderConflictError(`Cannot edit order in status ${fromStatus}`);
+    }
+
+    // Verify product and unit belong to this tenant AND unit belongs to product
+    const unit = await trx
+      .selectFrom('product_units')
+      .innerJoin('products', 'products.id', 'product_units.product_id')
+      .select([
+        'product_units.id',
+        'product_units.product_id',
+        'product_units.unit_name',
+        'products.name as product_name',
+      ])
+      .where('product_units.id', '=', input.productUnitId)
+      .where('product_units.product_id', '=', input.productId)
+      .executeTakeFirst();
+
+    if (!unit) {
+      throw new InvalidOrderEditError(
+        `Product unit ${input.productUnitId} does not belong to product ${input.productId} in this tenant`,
+      );
+    }
+
+    const customer = await trx
+      .selectFrom('customers')
+      .select(['id', 'tier'])
+      .where('id', '=', order.customer_id)
+      .executeTakeFirstOrThrow();
+
+    const serverPrice = await lookupUnitPriceVnd(trx, {
+      productUnitId: unit.id,
+      tier: customer.tier,
+    });
+    if (serverPrice === null) {
+      throw new InvalidOrderEditError(
+        `No price configured for unit ${unit.id} and tier ${customer.tier}`,
+      );
+    }
+
+    const existingLine = await trx
+      .selectFrom('order_lines')
+      .leftJoin(
+        'product_units',
+        'product_units.id',
+        'order_lines.product_unit_id',
+      )
+      .select([
+        'order_lines.line_no',
+        'order_lines.raw_text',
+        'order_lines.product_query',
+        'order_lines.product_unit_id',
+        'order_lines.qty',
+        'order_lines.unit_price_vnd',
+        'product_units.product_id as old_product_id',
+      ])
+      .where('order_lines.order_id', '=', order.id)
+      .where('order_lines.line_no', '=', input.lineNo)
+      .executeTakeFirst();
+
+    if (!existingLine) {
+      throw new InvalidOrderEditError(`Order line ${input.lineNo} not found`);
+    }
+
+    // Update the line with server-computed price
+    await trx
+      .updateTable('order_lines')
+      .set({
+        product_unit_id: unit.id,
+        qty: input.qty,
+        unit_price_vnd: serverPrice,
+        match_status: 'sales_edited',
+      })
+      .where('order_id', '=', order.id)
+      .where('line_no', '=', input.lineNo)
+      .execute();
+
+    // Recompute integer order total across all lines
+    const allLines = await trx
+      .selectFrom('order_lines')
+      .select(['qty', 'unit_price_vnd'])
+      .where('order_id', '=', order.id)
+      .execute();
+    const totalVnd = allLines.reduce(
+      (sum, l) => sum + (l.qty ?? 0) * (l.unit_price_vnd ?? 0),
+      0,
+    );
+
+    // Every sales edit sends the order back to awaiting_customer and increments version (hard-parts Section 5)
+    const updated = await transitionOrderStatus(trx, {
+      orderId: order.id,
+      from: fromStatus,
+      to: 'awaiting_customer',
+      expectedVersion: input.expectedVersion,
+      totalVnd,
+    });
+
+    // Learn customer-scoped alias from extracted product_query (falling back to raw_text if absent)
+    let aliasLearned = false;
+    if (existingLine.old_product_id !== input.productId) {
+      aliasLearned = await recordCustomerAlias(trx, {
+        tenantId: input.tenantId,
+        customerId: order.customer_id,
+        productId: input.productId,
+        rawPhrase: existingLine.product_query ?? existingLine.raw_text,
+      });
+    }
+
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: order.id,
+        actor: input.actor,
+        type: 'order.line_edited',
+        payload: {
+          lineNo: input.lineNo,
+          before: {
+            productId: existingLine.old_product_id,
+            productUnitId: existingLine.product_unit_id,
+            qty: existingLine.qty,
+            unitPriceVnd: existingLine.unit_price_vnd,
+          },
+          after: {
+            productId: input.productId,
+            productUnitId: unit.id,
+            qty: input.qty,
+            unitPriceVnd: serverPrice,
+          },
+          newVersion: updated.version,
+          totalVnd,
+          aliasLearned,
+        },
+      })
+      .execute();
+
+    await trx
+      .insertInto('messages')
+      .values({
+        tenant_id: input.tenantId,
+        conversation_id: order.conversation_id,
+        channel: 'system',
+        channel_message_id: `sales-edit:${order.id}:v${updated.version}:${randomUUID()}`,
+        direction: 'outbound',
+        text: `Nhân viên sale vừa cập nhật đơn sang bản v${updated.version} (${unit.product_name} x ${input.qty} ${unit.unit_name}, tổng ${totalVnd.toLocaleString('vi-VN')} đ). Anh/chị vui lòng bấm Xác nhận lại bản mới nhé.`,
+      })
+      .execute();
+
+    return {
+      orderId: updated.id,
+      status: 'awaiting_customer',
+      version: updated.version,
+      totalVnd,
+      aliasLearned,
+    };
+  });
+}

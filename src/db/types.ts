@@ -123,6 +123,7 @@ export interface OrderLinesTable {
   order_id: string;
   line_no: number;
   raw_text: string;
+  product_query: ColumnType<string | null, string | null | undefined>;
   product_unit_id: string | null;
   qty: number | null;
   unit_price_vnd: number | null;

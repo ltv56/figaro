@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'kysely';
+import { fromKysely, type PgBoss } from 'pg-boss';
 import type { LlmProvider } from '../agent/llm-provider.js';
 import {
   runMatchingPipeline,
@@ -14,6 +15,7 @@ import {
   transitionOrderStatus,
   type OrderStatus,
 } from '../orders/state-machine.js';
+import { PROCESS_TURN_QUEUE } from './queue.js';
 
 export interface ProcessTurnResult {
   status: 'processed' | 'skipped' | 'discarded';
@@ -114,7 +116,7 @@ function formatAskReply(lines: ProcessedOrderLine[]): string {
 export async function processConversationTurn(
   tenantDb: TenantDb,
   provider: LlmProvider,
-  input: { tenantId: string; conversationId: string },
+  input: { tenantId: string; conversationId: string; boss?: PgBoss },
 ): Promise<ProcessTurnResult> {
   // Phase 1: short transaction to read conversation, open order, and unprocessed messages
   const snapshot = await tenantDb.withTenant(input.tenantId, async (trx) => {
@@ -235,6 +237,8 @@ export async function processConversationTurn(
       upto,
       messages: newMessages.map((m) => m.text),
       openOrderLines,
+      openOrderId: openOrder?.id ?? null,
+      openOrderVersion: openOrder?.version ?? null,
     };
   });
 
@@ -300,6 +304,73 @@ export async function processConversationTurn(
     if (latestSeq > snapshot.upto) {
       // Newer message arrived during AI call -> discard stale result, queued stately job handles full batch
       return { status: 'discarded', reason: 'newer_messages_arrived' };
+    }
+
+    // Re-check open order snapshot: do not revive a cancelled order or overwrite a sales edit
+    if (snapshot.openOrderId !== null) {
+      const prevOrder = await trx
+        .selectFrom('orders')
+        .select(['id', 'status', 'version'])
+        .where('id', '=', snapshot.openOrderId)
+        .executeTakeFirst();
+
+      if (
+        !prevOrder ||
+        prevOrder.status === 'cancelled' ||
+        prevOrder.status === 'rejected' ||
+        prevOrder.status === 'confirmed'
+      ) {
+        await trx
+          .updateTable('conversations')
+          .set({
+            last_processed_seq: snapshot.upto,
+            updated_at: new Date(),
+          })
+          .where('id', '=', conv.id)
+          .execute();
+        await trx
+          .insertInto('audit_events')
+          .values({
+            tenant_id: input.tenantId,
+            order_id: snapshot.openOrderId,
+            actor: 'agent',
+            type: 'order.turn_discarded_cancelled',
+            payload: {
+              upto: snapshot.upto,
+              currentStatus: prevOrder?.status ?? 'missing',
+            },
+          })
+          .execute();
+        return { status: 'discarded', reason: 'open_order_cancelled' };
+      }
+
+      if (prevOrder.version !== snapshot.openOrderVersion) {
+        if (input.boss) {
+          await input.boss.upsert(
+            PROCESS_TURN_QUEUE,
+            { tenantId: input.tenantId, conversationId: conv.id },
+            { singletonKey: conv.id, startAfter: 0, db: fromKysely(trx) },
+          );
+        }
+        return { status: 'discarded', reason: 'open_order_changed' };
+      }
+    } else {
+      const appearedOpen = await trx
+        .selectFrom('orders')
+        .select(['id'])
+        .where('conversation_id', '=', conv.id)
+        .where('status', 'in', [...OPEN_BOT_STATUSES])
+        .executeTakeFirst();
+      if (appearedOpen) {
+        if (input.boss) {
+          await input.boss.upsert(
+            PROCESS_TURN_QUEUE,
+            { tenantId: input.tenantId, conversationId: conv.id },
+            { singletonKey: conv.id, startAfter: 0, db: fromKysely(trx) },
+          );
+        }
+        return { status: 'discarded', reason: 'open_order_changed' };
+      }
     }
 
     if (pipelineResult.outcome === 'handoff_sales') {
@@ -407,6 +478,7 @@ export async function processConversationTurn(
           order_id: orderId,
           line_no: line.lineNo,
           raw_text: line.rawText,
+          product_query: line.productQuery,
           product_unit_id: line.productUnitId,
           qty: line.qty,
           unit_price_vnd: line.unitPriceVnd,

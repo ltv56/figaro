@@ -31,7 +31,10 @@ import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
+import { searchProducts } from '../src/matching/search.js';
 import { approveOrder } from '../src/orders/approve.js';
+import { cancelOrder } from '../src/orders/cancel.js';
+import { salesEditOrderLine } from '../src/orders/sales-actions.js';
 import { OrderConflictError } from '../src/orders/state-machine.js';
 
 function createDeferred<T = void>() {
@@ -694,6 +697,153 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     expect(seenAfterApprove).not.toContain('DURING REVIEW MESSAGE');
   });
 
+  test('9. cancelling or sales-editing open order while AI runs discards stale result (no zombie order, no overwrite)', async () => {
+    const custCancel = await createCustomer('0009');
+    const ing1 = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custCancel,
+      channel: 'web',
+      channelMessageId: `midc-1-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+    const baseProvider = makeControlledProvider(() => ({
+      intent: 'order',
+      lines: [
+        {
+          raw_text: '5 bich tc den',
+          product_query: 'tc den',
+          qty: 5,
+          unit: 'bịch',
+          same_as_last_order: false,
+        },
+      ],
+    }));
+    const draft1 = await processConversationTurn(tenantDb, baseProvider, {
+      tenantId,
+      conversationId: ing1.conversationId,
+    });
+
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custCancel,
+      channel: 'web',
+      channelMessageId: `midc-2-${randomUUID()}`,
+      text: 'doi thanh 8 bich tc den',
+      debounceSeconds: 60,
+    });
+
+    const cancelDuringAi = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider(async () => {
+        await cancelOrder(tenantDb, {
+          tenantId,
+          orderId: draft1.orderId!,
+          actor: `customer:${custCancel}`,
+          actorRole: 'customer',
+          customerId: custCancel,
+        });
+        return {
+          intent: 'order',
+          lines: [
+            {
+              raw_text: '8 bich tc den',
+              product_query: 'tc den',
+              qty: 8,
+              unit: 'bịch',
+              same_as_last_order: false,
+            },
+          ],
+        };
+      }),
+      { tenantId, conversationId: ing1.conversationId, boss: appBoss },
+    );
+    expect(cancelDuringAi.status).toBe('discarded');
+    expect(cancelDuringAi.reason).toBe('open_order_cancelled');
+
+    const statusesAfterCancel = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('orders')
+        .select(['status'])
+        .where('conversation_id', '=', ing1.conversationId)
+        .execute(),
+    );
+    expect(statusesAfterCancel.map((s) => s.status)).toEqual(['cancelled']);
+
+    // Case 2: Sales edits open order while AI is running -> edit preserved & follow-up job queued
+    const custEdit = await createCustomer('0010');
+    const ing2 = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custEdit,
+      channel: 'web',
+      channelMessageId: `mide-1-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+    const draft2 = await processConversationTurn(tenantDb, baseProvider, {
+      tenantId,
+      conversationId: ing2.conversationId,
+    });
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custEdit,
+      channel: 'web',
+      channelMessageId: `mide-2-${randomUUID()}`,
+      text: 'them 1 bich nha',
+      debounceSeconds: 60,
+    });
+
+    const unitRow = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('product_units')
+        .select(['id', 'product_id'])
+        .where('unit_name', '=', 'bịch')
+        .limit(1)
+        .executeTakeFirstOrThrow(),
+    );
+
+    const editDuringAi = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider(async () => {
+        await salesEditOrderLine(tenantDb, {
+          tenantId,
+          orderId: draft2.orderId!,
+          lineNo: 1,
+          expectedVersion: draft2.orderVersion!,
+          productId: unitRow.product_id,
+          productUnitId: unitRow.id,
+          qty: 9,
+          actor: 'sales:linh',
+        });
+        return {
+          intent: 'order',
+          lines: [
+            {
+              raw_text: '6 bich tc den',
+              product_query: 'tc den',
+              qty: 6,
+              unit: 'bịch',
+              same_as_last_order: false,
+            },
+          ],
+        };
+      }),
+      { tenantId, conversationId: ing2.conversationId, boss: appBoss },
+    );
+    expect(editDuringAi.status).toBe('discarded');
+    expect(editDuringAi.reason).toBe('open_order_changed');
+
+    const lineQty = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('order_lines')
+        .select(['qty'])
+        .where('order_id', '=', draft2.orderId!)
+        .where('line_no', '=', 1)
+        .executeTakeFirstOrThrow(),
+    );
+    expect(lineQty.qty).toBe(9);
+  });
+
   test('10. transient LLM outage (503) throws for pg-boss retry without pausing bot; 400 still hands off to sales', async () => {
     const custRetry = await createCustomer('0011');
     const ing = await ingestInboundMessage(tenantDb, appBoss, {
@@ -845,5 +995,61 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
 
     const [resA] = await Promise.all([txA, txB]);
     expect(resA.status).toBe('processed');
+  });
+
+  test('12. alias learned from a chat-drafted line matches on the next product search', async () => {
+    const cust = await createCustomer('0013');
+    const ing = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: cust,
+      channel: 'web',
+      channelMessageId: `alias-chat-${randomUUID()}`,
+      text: 'lấy em 5 bịch tc đen',
+      debounceSeconds: 60,
+    });
+    const draft = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider(async () => ({
+        intent: 'order',
+        lines: [
+          {
+            raw_text: 'lấy em 5 bịch tc đen',
+            product_query: 'tc den',
+            qty: 5,
+            unit: 'bịch',
+            same_as_last_order: false,
+          },
+        ],
+      })),
+      { tenantId, conversationId: ing.conversationId },
+    );
+    expect(draft.status).toBe('processed');
+
+    const other = await ownerPool.query<{ product_id: string; id: string }>(
+      `SELECT u.product_id, u.id FROM product_units u
+       JOIN price_list pl ON pl.product_unit_id = u.id AND pl.tier = 'wholesale'
+       WHERE u.tenant_id = $1 AND u.product_id NOT IN (
+         SELECT pu.product_id FROM order_lines l JOIN product_units pu ON pu.id = l.product_unit_id
+         WHERE l.order_id = $2
+       ) LIMIT 1`,
+      [tenantId, draft.orderId],
+    );
+    const target = other.rows[0]!;
+    await salesEditOrderLine(tenantDb, {
+      tenantId,
+      orderId: draft.orderId!,
+      lineNo: 1,
+      expectedVersion: draft.orderVersion!,
+      productId: target.product_id,
+      productUnitId: target.id,
+      qty: 5,
+      actor: 'sales:linh',
+    });
+
+    const found = await tenantDb.withTenant(tenantId, (trx) =>
+      searchProducts(trx, { tenantId, customerId: cust, query: 'tc den' }),
+    );
+    expect(found[0]?.productId).toBe(target.product_id);
+    expect(found[0]?.aliasMatchType).toBe('customer_exact');
   });
 });
