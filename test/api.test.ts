@@ -147,6 +147,28 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
     expect(body.status).toBe(401);
   });
 
+  test('GET /demo/bootstrap returns 404 unless DEMO_MODE=true', async () => {
+    const prev = process.env['DEMO_MODE'];
+    delete process.env['DEMO_MODE'];
+    try {
+      const offRes = await fetch(`${baseUrl}/demo/bootstrap?slug=minh-an`);
+      expect(offRes.status).toBe(404);
+
+      process.env['DEMO_MODE'] = 'true';
+      const onRes = await fetch(`${baseUrl}/demo/bootstrap?slug=minh-an`);
+      expect(onRes.status).toBe(200);
+      const data = (await onRes.json()) as {
+        tenant: { settings: Record<string, unknown> };
+        tokens: { sales: string };
+      };
+      expect(data.tokens.sales.length).toBeGreaterThan(10);
+      expect(JSON.stringify(data.tenant.settings)).not.toContain('whsec_');
+    } finally {
+      if (prev === undefined) delete process.env['DEMO_MODE'];
+      else process.env['DEMO_MODE'] = prev;
+    }
+  });
+
   test('webhook requires valid per-tenant HMAC-SHA256 signature and fresh timestamp', async () => {
     const payloadStr = JSON.stringify({
       customerId,

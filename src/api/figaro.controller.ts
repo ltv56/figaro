@@ -31,7 +31,12 @@ import {
   salesRejectOrder,
 } from '../orders/sales-actions.js';
 import { importCatalogCsv } from '../tenants/catalog-import.js';
-import { AuthError, extractAuthClaims, getJwtSecret } from './auth.js';
+import {
+  AuthError,
+  extractAuthClaims,
+  getJwtSecret,
+  signToken,
+} from './auth.js';
 import { verifyWebhookSignature } from './webhook-signature.js';
 import {
   FIGARO_RUNTIME,
@@ -117,6 +122,66 @@ export class FigaroController {
 
   private isDemoMode(): boolean {
     return process.env['DEMO_MODE'] === 'true';
+  }
+
+  // Dev demo helper: only enabled when DEMO_MODE=true
+  @Get('demo/bootstrap')
+  async demoBootstrap(@Query('slug') slug = 'minh-an') {
+    if (process.env['DEMO_MODE'] !== 'true') {
+      throw new NotFoundException('Demo mode is disabled');
+    }
+    const rt = this.rt();
+    const tenantId = await rt.tenantDb.lookupTenantIdBySlug(slug);
+    if (!tenantId) {
+      throw new NotFoundException(`Tenant ${slug} not found`);
+    }
+
+    const data = await rt.tenantDb.withTenant(tenantId, async (trx) => {
+      const tenant = await trx
+        .selectFrom('tenants')
+        .select(['id', 'slug', 'name', 'settings'])
+        .where('id', '=', tenantId)
+        .executeTakeFirstOrThrow();
+      const customers = await trx
+        .selectFrom('customers')
+        .select(['id', 'name', 'tier', 'channel_user_id'])
+        .orderBy('created_at', 'asc')
+        .execute();
+      const conversations = await trx
+        .selectFrom('conversations')
+        .select(['id', 'customer_id', 'state', 'bot_paused'])
+        .orderBy('updated_at', 'desc')
+        .execute();
+      return { tenant, customers, conversations };
+    });
+
+    const firstCust = data.customers[0];
+    return {
+      tenant: data.tenant,
+      customers: data.customers,
+      conversations: data.conversations,
+      tokens: {
+        sales: signToken(
+          { sub: 'sales:linh', tenantId, role: 'sales' },
+          { secret: this.secret() },
+        ),
+        admin: signToken(
+          { sub: 'admin:minh', tenantId, role: 'admin' },
+          { secret: this.secret() },
+        ),
+        customer: firstCust
+          ? signToken(
+              {
+                sub: `customer:${firstCust.id}`,
+                tenantId,
+                role: 'customer',
+                customerId: firstCust.id,
+              },
+              { secret: this.secret() },
+            )
+          : null,
+      },
+    };
   }
 
   @Post('webhooks/:tenantSlug/chat')
