@@ -27,6 +27,7 @@ const ALL_TABLES = [
   'stock_reservations',
   'audit_events',
   'llm_calls',
+  'idempotency_keys',
 ] as const;
 
 interface SeededIds {
@@ -240,6 +241,18 @@ async function seedTenantFixture(
       cost_micro_usd: 45,
       status: 'ok',
       error_code: null,
+    })
+    .execute();
+
+  await ownerDb
+    .insertInto('idempotency_keys')
+    .values({
+      tenant_id: tenantId,
+      scope: `approve:sales:${label}`,
+      key: `seed-key-${label}`,
+      request_hash: 'seed-hash',
+      status_code: 200,
+      response_body: { ok: true },
     })
     .execute();
 

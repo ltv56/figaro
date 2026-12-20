@@ -174,6 +174,19 @@ export interface LlmCallsTable {
   created_at: Timestamp;
 }
 
+export interface IdempotencyKeysTable {
+  tenant_id: string;
+  scope: string;
+  key: string;
+  request_hash: string;
+  status_code: number | null;
+  response_body: ColumnType<
+    Record<string, unknown> | null,
+    Record<string, unknown> | null | undefined
+  >;
+  created_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -190,4 +203,5 @@ export interface Database {
   stock_reservations: StockReservationsTable;
   audit_events: AuditEventsTable;
   llm_calls: LlmCallsTable;
+  idempotency_keys: IdempotencyKeysTable;
 }

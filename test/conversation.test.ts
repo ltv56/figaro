@@ -31,6 +31,7 @@ import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
+import { approveOrder } from '../src/orders/approve.js';
 import { OrderConflictError } from '../src/orders/state-machine.js';
 
 function createDeferred<T = void>() {
@@ -575,7 +576,7 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     expect(err.statusCode).toBe(409);
   });
 
-  test('8. messages sent during takeover are not re-processed after release', async () => {
+  test('8. messages sent during takeover or while awaiting_review are not re-processed after release or approval', async () => {
     const custA = await createCustomer('0008');
     const first = await ingestInboundMessage(tenantDb, appBoss, {
       tenantId,
@@ -615,7 +616,7 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     });
 
     let seenAfterRelease = '';
-    await processConversationTurn(
+    const turn1 = await processConversationTurn(
       tenantDb,
       makeControlledProvider((req) => {
         seenAfterRelease += JSON.stringify(req.messages);
@@ -636,6 +637,61 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     );
     expect(seenAfterRelease).toContain('5 bich tc den');
     expect(seenAfterRelease).not.toContain('SALES HANDLED');
+
+    // Customer confirms -> awaiting_review, then sends a message while in awaiting_review
+    const confirmed = await customerConfirmOrder(tenantDb, {
+      tenantId,
+      orderId: turn1.orderId!,
+      expectedVersion: turn1.orderVersion!,
+      customerId: custA,
+    });
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custA,
+      channel: 'web',
+      channelMessageId: `rev-1-${randomUUID()}`,
+      text: 'DURING REVIEW MESSAGE',
+      debounceSeconds: 60,
+    });
+    await approveOrder(tenantDb, {
+      tenantId,
+      orderId: confirmed.id,
+      expectedVersion: confirmed.version,
+      idempotencyKey: `rev-appr-${randomUUID()}`,
+      actor: 'sales:linh',
+    });
+
+    // Next message after approval must NOT replay DURING REVIEW MESSAGE
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custA,
+      channel: 'web',
+      channelMessageId: `rev-2-${randomUUID()}`,
+      text: '2 hu mut dau',
+      debounceSeconds: 60,
+    });
+    let seenAfterApprove = '';
+    await processConversationTurn(
+      tenantDb,
+      makeControlledProvider((req) => {
+        seenAfterApprove += JSON.stringify(req.messages);
+        return {
+          intent: 'order',
+          lines: [
+            {
+              raw_text: '2 hu mut dau',
+              product_query: 'mut dau',
+              qty: 2,
+              unit: 'hũ',
+              same_as_last_order: false,
+            },
+          ],
+        };
+      }),
+      { tenantId, conversationId: first.conversationId },
+    );
+    expect(seenAfterApprove).toContain('2 hu mut dau');
+    expect(seenAfterApprove).not.toContain('DURING REVIEW MESSAGE');
   });
 
   test('10. transient LLM outage (503) throws for pg-boss retry without pausing bot; 400 still hands off to sales', async () => {
