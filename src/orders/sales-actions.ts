@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { fromKysely, type PgBoss } from 'pg-boss';
+import { NOTIFY_CUSTOMER_QUEUE } from '../conversation/queue.js';
 import type { TenantDb } from '../db/tenant-db.js';
 import { recordCustomerAlias } from '../matching/search.js';
 import { lookupUnitPriceVnd } from './pricing.js';
 import {
+  advanceConversationLastProcessedSeq,
   OrderConflictError,
   transitionOrderStatus,
   type OrderStatus,
@@ -212,6 +215,59 @@ export async function salesEditOrderLine(
       version: updated.version,
       totalVnd,
       aliasLearned,
+    };
+  });
+}
+
+export async function salesRejectOrder(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    orderId: string;
+    expectedVersion: number;
+    actor: string;
+    reason: string;
+    boss?: PgBoss;
+  },
+): Promise<{ orderId: string; status: 'rejected'; version: number }> {
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    const updated = await transitionOrderStatus(trx, {
+      orderId: input.orderId,
+      from: 'awaiting_review',
+      to: 'rejected',
+      expectedVersion: input.expectedVersion,
+    });
+    await advanceConversationLastProcessedSeq(trx, updated.conversation_id);
+
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: updated.id,
+        actor: input.actor,
+        type: 'order.rejected',
+        payload: { version: updated.version, reason: input.reason },
+      })
+      .execute();
+
+    if (input.boss) {
+      await input.boss.send(
+        NOTIFY_CUSTOMER_QUEUE,
+        {
+          tenantId: input.tenantId,
+          orderId: updated.id,
+          conversationId: updated.conversation_id,
+          event: 'order.rejected',
+          reason: input.reason,
+        },
+        { db: fromKysely(trx) },
+      );
+    }
+
+    return {
+      orderId: updated.id,
+      status: 'rejected',
+      version: updated.version,
     };
   });
 }
