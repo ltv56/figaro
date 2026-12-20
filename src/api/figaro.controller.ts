@@ -1,0 +1,624 @@
+import { randomUUID } from 'node:crypto';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Inject,
+  NotFoundException,
+  Optional,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Req,
+} from '@nestjs/common';
+import { z } from 'zod';
+import { ingestInboundMessage } from '../conversation/ingest.js';
+import {
+  customerConfirmOrder,
+  processConversationTurn,
+  setConversationBotPaused,
+} from '../conversation/worker.js';
+import { approveOrder } from '../orders/approve.js';
+import { cancelOrder } from '../orders/cancel.js';
+import {
+  salesEditOrderLine,
+  salesRejectOrder,
+} from '../orders/sales-actions.js';
+import { AuthError, extractAuthClaims, getJwtSecret } from './auth.js';
+import { verifyWebhookSignature } from './webhook-signature.js';
+import {
+  FIGARO_RUNTIME,
+  ManagedFigaroRuntime,
+  type FigaroRuntime,
+} from './runtime.service.js';
+
+const WebhookChatSchema = z.object({
+  customerId: z.string().uuid().optional(),
+  customerPhone: z.string().trim().min(6).optional(),
+  channel: z.string().trim().min(1).default('web'),
+  channelMessageId: z.string().trim().min(1),
+  text: z.string().trim().min(1).max(2000),
+  debounceSeconds: z.number().int().min(0).max(60).optional(),
+});
+
+const PostMessageSchema = z.object({
+  text: z.string().trim().min(1).max(2000),
+  channelMessageId: z.string().trim().min(1).optional(),
+  debounceSeconds: z.number().int().min(0).max(60).optional(),
+  processImmediately: z.boolean().optional(),
+});
+
+const CustomerConfirmSchema = z.object({
+  version: z.number().int().positive(),
+});
+
+const EditLineSchema = z.object({
+  productId: z.string().uuid(),
+  productUnitId: z.string().uuid(),
+  qty: z.number().int().positive(),
+});
+
+const RejectSchema = z.object({
+  reason: z.string().trim().min(1).max(500),
+});
+
+const CancelSchema = z.object({
+  reason: z.string().trim().max(500).optional(),
+});
+
+function parseIfMatch(header: string | undefined): number {
+  if (!header) {
+    throw new BadRequestException('Missing If-Match header');
+  }
+  const cleaned = header.replace(/^W\//, '').replaceAll('"', '').trim();
+  const version = Number(cleaned);
+  if (!Number.isInteger(version) || version < 1) {
+    throw new BadRequestException(`Invalid If-Match version: ${header}`);
+  }
+  return version;
+}
+
+@Controller()
+export class FigaroController {
+  constructor(
+    private readonly managed: ManagedFigaroRuntime,
+    @Optional()
+    @Inject(FIGARO_RUNTIME)
+    private readonly injected?: FigaroRuntime,
+  ) {}
+
+  private rt(): FigaroRuntime {
+    return this.injected ?? this.managed.getRuntime();
+  }
+
+  private secret(): string {
+    return this.rt().jwtSecret ?? getJwtSecret();
+  }
+
+  private isDemoMode(): boolean {
+    return process.env['DEMO_MODE'] === 'true';
+  }
+
+  @Post('webhooks/:tenantSlug/chat')
+  @HttpCode(200)
+  async webhookChat(
+    @Param('tenantSlug') tenantSlug: string,
+    @Headers('x-figaro-timestamp') timestampHeader: string | undefined,
+    @Headers('x-figaro-signature') signatureHeader: string | undefined,
+    @Req() req: { rawBody?: Buffer },
+    @Body() body: unknown,
+  ) {
+    const rt = this.rt();
+    const tenantId = await rt.tenantDb.lookupTenantIdBySlug(tenantSlug);
+    if (!tenantId) {
+      throw new NotFoundException(`Tenant ${tenantSlug} not found`);
+    }
+
+    const secretRow = await rt.tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('tenant_webhook_secrets')
+        .select(['secret'])
+        .where('tenant_id', '=', tenantId)
+        .executeTakeFirst(),
+    );
+    if (!secretRow) {
+      throw new AuthError(401, 'Webhook secret not configured for tenant');
+    }
+
+    const rawBody = req.rawBody ?? Buffer.from(JSON.stringify(body ?? {}));
+    verifyWebhookSignature({
+      secret: secretRow.secret,
+      timestampHeader,
+      signatureHeader,
+      rawBody,
+    });
+
+    const parsed = WebhookChatSchema.parse(body);
+
+    let customerId = parsed.customerId;
+    if (!customerId && parsed.customerPhone) {
+      const phone = parsed.customerPhone;
+      const found = await rt.tenantDb.withTenant(tenantId, (trx) =>
+        trx
+          .selectFrom('customers')
+          .select(['id'])
+          .where('phone', '=', phone)
+          .executeTakeFirst(),
+      );
+      customerId = found?.id;
+    }
+    if (!customerId) {
+      throw new BadRequestException(
+        'customerId or existing customerPhone is required',
+      );
+    }
+
+    return ingestInboundMessage(rt.tenantDb, rt.boss, {
+      tenantId,
+      customerId,
+      channel: parsed.channel,
+      channelMessageId: parsed.channelMessageId,
+      text: parsed.text,
+      debounceSeconds: this.isDemoMode() ? parsed.debounceSeconds : undefined,
+    });
+  }
+
+  @Post('conversations/:id/messages')
+  async postConversationMessage(
+    @Param('id') conversationId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['customer', 'sales', 'admin'],
+      this.secret(),
+    );
+    const parsed = PostMessageSchema.parse(body);
+    const rt = this.rt();
+
+    if (claims.role === 'customer') {
+      if (!claims.customerId) {
+        throw new BadRequestException('Customer token missing customerId');
+      }
+      const allowDemoOverrides = this.isDemoMode();
+      const processImmediately =
+        allowDemoOverrides && Boolean(parsed.processImmediately);
+      const debounceSeconds = processImmediately
+        ? 60
+        : allowDemoOverrides
+          ? parsed.debounceSeconds
+          : undefined;
+
+      const ing = await ingestInboundMessage(rt.tenantDb, rt.boss, {
+        tenantId: claims.tenantId,
+        customerId: claims.customerId,
+        channel: 'web',
+        channelMessageId: parsed.channelMessageId ?? `web-${randomUUID()}`,
+        text: parsed.text,
+        debounceSeconds,
+      });
+
+      if (processImmediately && !ing.duplicate) {
+        const turn = await processConversationTurn(rt.tenantDb, rt.provider, {
+          tenantId: claims.tenantId,
+          conversationId: ing.conversationId,
+          boss: rt.boss,
+        });
+        return { ...ing, turn };
+      }
+      return ing;
+    }
+
+    // Sales / Admin reply automatically pauses bot for this conversation (spec fixed rule)
+    return rt.tenantDb.withTenant(claims.tenantId, async (trx) => {
+      await trx
+        .updateTable('conversations')
+        .set({ bot_paused: true, updated_at: new Date() })
+        .where('id', '=', conversationId)
+        .execute();
+
+      const msg = await trx
+        .insertInto('messages')
+        .values({
+          tenant_id: claims.tenantId,
+          conversation_id: conversationId,
+          channel: 'sales',
+          channel_message_id:
+            parsed.channelMessageId ?? `sales-${randomUUID()}`,
+          direction: 'outbound',
+          text: parsed.text,
+        })
+        .returning(['id', 'seq', 'text', 'direction', 'channel', 'created_at'])
+        .executeTakeFirstOrThrow();
+
+      await trx
+        .insertInto('audit_events')
+        .values({
+          tenant_id: claims.tenantId,
+          order_id: null,
+          actor: claims.sub,
+          type: 'conversation.sales_replied',
+          payload: { conversationId, messageId: msg.id },
+        })
+        .execute();
+
+      return { message: msg, botPaused: true };
+    });
+  }
+
+  @Get('conversations/:id/messages')
+  async getConversationMessages(
+    @Param('id') conversationId: string,
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['customer', 'sales', 'admin'],
+      this.secret(),
+    );
+    const rt = this.rt();
+
+    return rt.tenantDb.withTenant(claims.tenantId, async (trx) => {
+      const conv = await trx
+        .selectFrom('conversations')
+        .select([
+          'id',
+          'customer_id',
+          'state',
+          'bot_paused',
+          'last_processed_seq',
+        ])
+        .where('id', '=', conversationId)
+        .executeTakeFirst();
+
+      if (!conv) {
+        throw new NotFoundException(`Conversation ${conversationId} not found`);
+      }
+      if (
+        claims.role === 'customer' &&
+        conv.customer_id !== claims.customerId
+      ) {
+        throw new NotFoundException(`Conversation ${conversationId} not found`);
+      }
+
+      const messages = await trx
+        .selectFrom('messages')
+        .select(['id', 'seq', 'channel', 'direction', 'text', 'created_at'])
+        .where('conversation_id', '=', conv.id)
+        .orderBy('seq', 'asc')
+        .execute();
+
+      const latestOrder = await trx
+        .selectFrom('orders')
+        .select(['id', 'status', 'total_vnd', 'version', 'updated_at'])
+        .where('conversation_id', '=', conv.id)
+        .orderBy('updated_at', 'desc')
+        .limit(1)
+        .executeTakeFirst();
+
+      const orderLines = latestOrder
+        ? await trx
+            .selectFrom('order_lines')
+            .leftJoin(
+              'product_units',
+              'product_units.id',
+              'order_lines.product_unit_id',
+            )
+            .leftJoin('products', 'products.id', 'product_units.product_id')
+            .select([
+              'order_lines.line_no',
+              'order_lines.raw_text',
+              'order_lines.qty',
+              'order_lines.unit_price_vnd',
+              'order_lines.match_status',
+              'order_lines.match_score',
+              'product_units.id as product_unit_id',
+              'product_units.unit_name',
+              'products.id as product_id',
+              'products.name as product_name',
+            ])
+            .where('order_lines.order_id', '=', latestOrder.id)
+            .orderBy('order_lines.line_no', 'asc')
+            .execute()
+        : [];
+
+      return {
+        conversation: conv,
+        messages,
+        latestOrder: latestOrder ? { ...latestOrder, lines: orderLines } : null,
+      };
+    });
+  }
+
+  @Post('conversations/:id/takeover')
+  @HttpCode(200)
+  async takeover(
+    @Param('id') conversationId: string,
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    await setConversationBotPaused(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      conversationId,
+      paused: true,
+      actor: claims.sub,
+    });
+    return { conversationId, botPaused: true };
+  }
+
+  @Post('conversations/:id/release')
+  @HttpCode(200)
+  async release(
+    @Param('id') conversationId: string,
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    await setConversationBotPaused(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      conversationId,
+      paused: false,
+      actor: claims.sub,
+    });
+    return { conversationId, botPaused: false };
+  }
+
+  @Post('orders/:id/customer-confirm')
+  @HttpCode(200)
+  async confirmByCustomer(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = extractAuthClaims(authHeader, ['customer'], this.secret());
+    if (!claims.customerId) {
+      throw new BadRequestException('Customer token missing customerId');
+    }
+    const parsed = CustomerConfirmSchema.parse(body);
+    return customerConfirmOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion: parsed.version,
+      customerId: claims.customerId,
+    });
+  }
+
+  @Get('review-queue')
+  async reviewQueue(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query('status') statusFilter?: string,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    return this.rt().tenantDb.withTenant(claims.tenantId, async (trx) => {
+      let query = trx
+        .selectFrom('orders')
+        .innerJoin('customers', 'customers.id', 'orders.customer_id')
+        .select([
+          'orders.id',
+          'orders.conversation_id',
+          'orders.status',
+          'orders.total_vnd',
+          'orders.version',
+          'orders.created_at',
+          'orders.updated_at',
+          'customers.name as customer_name',
+          'customers.tier as customer_tier',
+        ])
+        .orderBy('orders.updated_at', 'desc');
+
+      if (!statusFilter || statusFilter === 'awaiting_review') {
+        query = query.where('orders.status', '=', 'awaiting_review');
+      } else if (statusFilter !== 'all') {
+        query = query.where('orders.status', '=', statusFilter);
+      }
+
+      const orders = await query.limit(50).execute();
+      if (orders.length === 0) return { orders: [] };
+
+      const lines = await trx
+        .selectFrom('order_lines')
+        .leftJoin(
+          'product_units',
+          'product_units.id',
+          'order_lines.product_unit_id',
+        )
+        .leftJoin('products', 'products.id', 'product_units.product_id')
+        .select([
+          'order_lines.order_id',
+          'order_lines.line_no',
+          'order_lines.raw_text',
+          'order_lines.qty',
+          'order_lines.unit_price_vnd',
+          'order_lines.match_status',
+          'order_lines.match_score',
+          'product_units.id as product_unit_id',
+          'product_units.unit_name',
+          'products.id as product_id',
+          'products.name as product_name',
+          'products.sku',
+        ])
+        .where(
+          'order_lines.order_id',
+          'in',
+          orders.map((o) => o.id),
+        )
+        .orderBy('order_lines.line_no', 'asc')
+        .execute();
+
+      const linesByOrder = new Map<string, typeof lines>();
+      for (const l of lines) {
+        const list = linesByOrder.get(l.order_id) ?? [];
+        list.push(l);
+        linesByOrder.set(l.order_id, list);
+      }
+
+      return {
+        orders: orders.map((o) => ({
+          ...o,
+          lines: linesByOrder.get(o.id) ?? [],
+        })),
+      };
+    });
+  }
+
+  @Patch('orders/:id/lines/:lineNo')
+  async editLine(
+    @Param('id') orderId: string,
+    @Param('lineNo') lineNoRaw: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    const expectedVersion = parseIfMatch(ifMatch);
+    const lineNo = Number(lineNoRaw);
+    if (!Number.isInteger(lineNo) || lineNo < 1) {
+      throw new BadRequestException('Invalid lineNo');
+    }
+    const parsed = EditLineSchema.parse(body);
+
+    return salesEditOrderLine(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      lineNo,
+      expectedVersion,
+      productId: parsed.productId,
+      productUnitId: parsed.productUnitId,
+      qty: parsed.qty,
+      actor: claims.sub,
+    });
+  }
+
+  @Post('orders/:id/approve')
+  @HttpCode(200)
+  async approve(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const expectedVersion = parseIfMatch(ifMatch);
+    const rt = this.rt();
+
+    return approveOrder(rt.tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+      boss: rt.boss,
+    });
+  }
+
+  @Post('orders/:id/reject')
+  @HttpCode(200)
+  async reject(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    const expectedVersion = parseIfMatch(ifMatch);
+    const parsed = RejectSchema.parse(body);
+
+    return salesRejectOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      actor: claims.sub,
+      reason: parsed.reason,
+      boss: this.rt().boss,
+    });
+  }
+
+  @Post('orders/:id/cancel')
+  @HttpCode(200)
+  async cancel(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['customer', 'sales', 'admin'],
+      this.secret(),
+    );
+    const parsed = CancelSchema.parse(body ?? {});
+    if (claims.role === 'customer') {
+      if (!claims.customerId) {
+        throw new BadRequestException('Customer token missing customerId');
+      }
+      return cancelOrder(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        orderId,
+        actor: claims.sub,
+        actorRole: 'customer',
+        customerId: claims.customerId,
+        reason: parsed.reason,
+        boss: this.rt().boss,
+      });
+    }
+    return cancelOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      actor: claims.sub,
+      actorRole: 'sales',
+      reason: parsed.reason,
+      boss: this.rt().boss,
+    });
+  }
+
+  @Get('orders/:id/audit')
+  async orderAudit(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    const events = await this.rt().tenantDb.withTenant(claims.tenantId, (trx) =>
+      trx
+        .selectFrom('audit_events')
+        .select(['id', 'order_id', 'actor', 'type', 'payload', 'created_at'])
+        .where('order_id', '=', orderId)
+        .orderBy('created_at', 'asc')
+        .execute(),
+    );
+    return { events };
+  }
+}

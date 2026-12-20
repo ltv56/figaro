@@ -348,6 +348,15 @@ export async function seedTenantA(ownerPool: Pool): Promise<SeedResult> {
       .returning(['id', 'slug'])
       .executeTakeFirstOrThrow();
 
+    await trx
+      .insertInto('tenant_webhook_secrets')
+      .values({
+        tenant_id: tenant.id,
+        secret: 'whsec_minh_an_dev_fake_secret',
+      })
+      .onConflict((oc) => oc.column('tenant_id').doNothing())
+      .execute();
+
     const warehouse = await trx
       .insertInto('warehouses')
       .values({

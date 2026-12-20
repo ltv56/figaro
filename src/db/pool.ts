@@ -20,23 +20,36 @@ const appPoolTypes: CustomTypesConfig = {
   },
 };
 
+function attachPoolErrorHandler(pool: Pool, label: string): Pool {
+  pool.on('error', (err) => {
+    console.error(`[pg-pool:${label}] idle client error:`, err.message);
+  });
+  return pool;
+}
+
 export function createAppPool(
   connectionString: string,
   options?: { max?: number },
 ): Pool {
-  return new Pool({
-    connectionString,
-    max: options?.max,
-    types: appPoolTypes,
-  });
+  return attachPoolErrorHandler(
+    new Pool({
+      connectionString,
+      max: options?.max,
+      types: appPoolTypes,
+    }),
+    'app',
+  );
 }
 
 export function createOwnerPool(
   connectionString: string,
   options?: { max?: number },
 ): Pool {
-  return new Pool({
-    connectionString,
-    max: options?.max,
-  });
+  return attachPoolErrorHandler(
+    new Pool({
+      connectionString,
+      max: options?.max,
+    }),
+    'owner',
+  );
 }

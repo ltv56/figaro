@@ -188,6 +188,12 @@ export interface IdempotencyKeysTable {
   created_at: Timestamp;
 }
 
+export interface TenantWebhookSecretsTable {
+  tenant_id: string;
+  secret: string;
+  updated_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -205,4 +211,5 @@ export interface Database {
   audit_events: AuditEventsTable;
   llm_calls: LlmCallsTable;
   idempotency_keys: IdempotencyKeysTable;
+  tenant_webhook_secrets: TenantWebhookSecretsTable;
 }

@@ -28,6 +28,7 @@ const ALL_TABLES = [
   'audit_events',
   'llm_calls',
   'idempotency_keys',
+  'tenant_webhook_secrets',
 ] as const;
 
 interface SeededIds {
@@ -253,6 +254,14 @@ async function seedTenantFixture(
       request_hash: 'seed-hash',
       status_code: 200,
       response_body: { ok: true },
+    })
+    .execute();
+
+  await ownerDb
+    .insertInto('tenant_webhook_secrets')
+    .values({
+      tenant_id: tenantId,
+      secret: `whsec_test_${label}`,
     })
     .execute();
 
