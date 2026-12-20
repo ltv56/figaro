@@ -40,6 +40,7 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
   let customerId: string;
   let customerToken: string;
   let salesToken: string;
+  let adminToken: string;
   const jwtSecret = 'test-secret-key';
 
   beforeAll(async () => {
@@ -75,6 +76,10 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
     );
     salesToken = signToken(
       { sub: 'sales:linh', tenantId, role: 'sales' },
+      { secret: jwtSecret },
+    );
+    adminToken = signToken(
+      { sub: 'admin:minh', tenantId, role: 'admin' },
       { secret: jwtSecret },
     );
 
@@ -316,6 +321,26 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
         },
       );
       expect(salesCancelRes.status).toBe(200);
+
+      // 7. Admin settings update works under column-level UPDATE(settings) grant & search debug works
+      const settingsRes = await fetch(`${baseUrl}/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ debounce_seconds: 6 }),
+      });
+      expect(settingsRes.status).toBe(200);
+
+      const searchRes = await fetch(`${baseUrl}/products/search?q=tc+den`, {
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(searchRes.status).toBe(200);
+      const searchData = (await searchRes.json()) as {
+        results: Array<{ sku: string }>;
+      };
+      expect(searchData.results[0]?.sku).toBe('TC-DEN-1KG');
     } finally {
       if (prevDemo === undefined) delete process.env['DEMO_MODE'];
       else process.env['DEMO_MODE'] = prevDemo;

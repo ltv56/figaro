@@ -12,6 +12,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Req,
 } from '@nestjs/common';
@@ -22,12 +23,14 @@ import {
   processConversationTurn,
   setConversationBotPaused,
 } from '../conversation/worker.js';
+import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
 import {
   salesEditOrderLine,
   salesRejectOrder,
 } from '../orders/sales-actions.js';
+import { importCatalogCsv } from '../tenants/catalog-import.js';
 import { AuthError, extractAuthClaims, getJwtSecret } from './auth.js';
 import { verifyWebhookSignature } from './webhook-signature.js';
 import {
@@ -68,6 +71,19 @@ const RejectSchema = z.object({
 
 const CancelSchema = z.object({
   reason: z.string().trim().max(500).optional(),
+});
+
+const CsvImportSchema = z.object({
+  csvText: z.string().min(1),
+  warehouseId: z.string().uuid().optional(),
+});
+
+const SettingsSchema = z.object({
+  debounce_seconds: z.number().int().min(0).max(60).optional(),
+  auto_accept_threshold: z.number().min(0.5).max(1).optional(),
+  ask_threshold: z.number().min(0.1).max(0.95).optional(),
+  max_line_qty: z.number().int().min(1).max(100_000).optional(),
+  abbreviations: z.record(z.string(), z.string()).optional(),
 });
 
 function parseIfMatch(header: string | undefined): number {
@@ -620,5 +636,109 @@ export class FigaroController {
         .execute(),
     );
     return { events };
+  }
+
+  @Post('admin/catalog/import')
+  @HttpCode(200)
+  async adminCatalogImport(
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = extractAuthClaims(authHeader, ['admin'], this.secret());
+    const parsed = CsvImportSchema.parse(body);
+
+    return this.rt().tenantDb.withTenant(claims.tenantId, async (trx) => {
+      let warehouseId = parsed.warehouseId;
+      if (!warehouseId) {
+        const wh = await trx
+          .selectFrom('warehouses')
+          .select(['id'])
+          .where('is_default', '=', true)
+          .limit(1)
+          .executeTakeFirst();
+        warehouseId = wh?.id;
+      }
+      if (!warehouseId) {
+        throw new BadRequestException('No default warehouse found');
+      }
+      const res = await importCatalogCsv(trx, {
+        tenantId: claims.tenantId,
+        warehouseId,
+        csvText: parsed.csvText,
+      });
+      if (!res.ok) {
+        throw new BadRequestException({
+          message: 'CSV validation failed',
+          errors: res.errors,
+        });
+      }
+      return res;
+    });
+  }
+
+  @Put('admin/settings')
+  async adminUpdateSettings(
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = extractAuthClaims(authHeader, ['admin'], this.secret());
+    const parsed = SettingsSchema.parse(body);
+
+    return this.rt().tenantDb.withTenant(claims.tenantId, async (trx) => {
+      const current = await trx
+        .selectFrom('tenants')
+        .select(['settings'])
+        .where('id', '=', claims.tenantId)
+        .executeTakeFirstOrThrow();
+
+      const merged = { ...current.settings, ...parsed };
+      await trx
+        .updateTable('tenants')
+        .set({ settings: merged })
+        .where('id', '=', claims.tenantId)
+        .execute();
+
+      return { settings: merged };
+    });
+  }
+
+  @Get('products/search')
+  async debugProductSearch(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query('q') q = '',
+  ) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    const results = await this.rt().tenantDb.withTenant(
+      claims.tenantId,
+      async (trx) => {
+        const tenant = await trx
+          .selectFrom('tenants')
+          .select(['settings'])
+          .where('id', '=', claims.tenantId)
+          .executeTakeFirst();
+        const rawAbbrev = tenant?.settings?.['abbreviations'];
+        const abbreviations: Record<string, string> = {};
+        if (
+          rawAbbrev &&
+          typeof rawAbbrev === 'object' &&
+          !Array.isArray(rawAbbrev)
+        ) {
+          for (const [k, v] of Object.entries(rawAbbrev)) {
+            if (typeof v === 'string') abbreviations[k] = v;
+          }
+        }
+        return searchProducts(trx, {
+          tenantId: claims.tenantId,
+          query: q,
+          abbreviations,
+          limit: 10,
+        });
+      },
+    );
+    return { query: q, results };
   }
 }
