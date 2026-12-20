@@ -123,6 +123,7 @@ export interface OrderLinesTable {
   order_id: string;
   line_no: number;
   raw_text: string;
+  product_query: ColumnType<string | null, string | null | undefined>;
   product_unit_id: string | null;
   qty: number | null;
   unit_price_vnd: number | null;
@@ -174,6 +175,25 @@ export interface LlmCallsTable {
   created_at: Timestamp;
 }
 
+export interface IdempotencyKeysTable {
+  tenant_id: string;
+  scope: string;
+  key: string;
+  request_hash: string;
+  status_code: number | null;
+  response_body: ColumnType<
+    Record<string, unknown> | null,
+    Record<string, unknown> | null | undefined
+  >;
+  created_at: Timestamp;
+}
+
+export interface TenantWebhookSecretsTable {
+  tenant_id: string;
+  secret: string;
+  updated_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -190,4 +210,6 @@ export interface Database {
   stock_reservations: StockReservationsTable;
   audit_events: AuditEventsTable;
   llm_calls: LlmCallsTable;
+  idempotency_keys: IdempotencyKeysTable;
+  tenant_webhook_secrets: TenantWebhookSecretsTable;
 }

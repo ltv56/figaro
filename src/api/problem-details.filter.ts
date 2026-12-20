@@ -1,0 +1,106 @@
+import {
+  type ArgumentsHost,
+  Catch,
+  type ExceptionFilter,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
+import { ZodError } from 'zod';
+import {
+  IdempotencyKeyMismatchError,
+  InsufficientStockError,
+} from '../orders/approve.js';
+import { InvalidOrderEditError } from '../orders/sales-actions.js';
+import {
+  OrderConflictError,
+  OrderNotFoundError,
+} from '../orders/state-machine.js';
+import { AuthError } from './auth.js';
+
+interface HttpRequestLike {
+  originalUrl?: string;
+}
+
+interface HttpResponseLike {
+  status(code: number): {
+    type(contentType: string): {
+      json(body: unknown): void;
+    };
+  };
+}
+
+// RFC 9457 application/problem+json error formatting
+@Catch()
+export class ProblemDetailsFilter implements ExceptionFilter {
+  catch(exception: unknown, host: ArgumentsHost): void {
+    const ctx = host.switchToHttp();
+    const res = ctx.getResponse<HttpResponseLike>();
+    const req = ctx.getRequest<HttpRequestLike>();
+
+    let status = HttpStatus.INTERNAL_SERVER_ERROR;
+    let title = 'Internal Server Error';
+    let detail = 'Unexpected error';
+    const extra: Record<string, unknown> = {};
+
+    if (exception instanceof ZodError) {
+      status = HttpStatus.BAD_REQUEST;
+      title = 'Validation Failed';
+      detail = exception.issues
+        .map((i) => `${i.path.join('.')}: ${i.message}`)
+        .join('; ');
+      extra['issues'] = exception.issues;
+    } else if (exception instanceof AuthError) {
+      status = exception.statusCode;
+      title = status === 401 ? 'Unauthorized' : 'Forbidden';
+      detail = exception.message;
+    } else if (exception instanceof IdempotencyKeyMismatchError) {
+      status = HttpStatus.UNPROCESSABLE_ENTITY;
+      title = 'Idempotency Key Payload Mismatch';
+      detail = exception.message;
+    } else if (exception instanceof InsufficientStockError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Insufficient Stock';
+      detail = exception.message;
+      extra['shortfalls'] = exception.shortfalls;
+    } else if (exception instanceof OrderNotFoundError) {
+      status = HttpStatus.NOT_FOUND;
+      title = 'Order Not Found';
+      detail = exception.message;
+    } else if (exception instanceof OrderConflictError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Order Conflict';
+      detail = exception.message;
+      if (exception.latestOrder) {
+        extra['latestOrder'] = exception.latestOrder;
+      }
+    } else if (exception instanceof InvalidOrderEditError) {
+      status = HttpStatus.BAD_REQUEST;
+      title = 'Invalid Order Edit';
+      detail = exception.message;
+    } else if (exception instanceof HttpException) {
+      status = exception.getStatus();
+      const body = exception.getResponse();
+      title = exception.name;
+      detail =
+        typeof body === 'string'
+          ? body
+          : typeof body === 'object' && body !== null && 'message' in body
+            ? String((body as { message: unknown }).message)
+            : exception.message;
+    } else if (exception instanceof Error) {
+      detail = exception.message;
+    }
+
+    res
+      .status(status)
+      .type('application/problem+json')
+      .json({
+        type: `https://figaro.local/problems/${status}`,
+        title,
+        status,
+        detail,
+        instance: req.originalUrl,
+        ...extra,
+      });
+  }
+}
