@@ -15,6 +15,7 @@ import {
   IdempotencyKeyMismatchError,
   InsufficientStockError,
 } from '../src/orders/approve.js';
+import { cancelOrder } from '../src/orders/cancel.js';
 import { OrderConflictError } from '../src/orders/state-machine.js';
 
 describe('Order approval, inventory reservation, cancel, and concurrency invariants', () => {
@@ -470,5 +471,142 @@ describe('Order approval, inventory reservation, cancel, and concurrency invaria
     );
     const okRow = resRows.find((r) => r.product_id === prodOk.productId);
     expect(okRow?.qty).toBe(15);
+  });
+
+  test('6. double concurrent cancel releases stock once; interleaved approve/cancel keeps reserved === sum(unreleased)', async () => {
+    const prod = await createTestProduct('CXL-INV', 100, [
+      { name: 'bịch', baseQty: 1, price: 40_000 },
+    ]);
+    const custId = await createCustomer('1000006');
+
+    const order = await createOrderReadyForReview(custId, [
+      { productUnitId: prod.unitIds['bịch']!, qty: 7, unitPriceVnd: 40_000 },
+    ]);
+    await approveOrder(tenantDb, {
+      tenantId,
+      orderId: order.orderId,
+      expectedVersion: order.version,
+      idempotencyKey: `cxl-appr-${randomUUID()}`,
+      actor: 'sales:linh',
+    });
+
+    // Customer cannot cancel after confirmed -> 409 AND audit trace committed for sales
+    await expect(
+      cancelOrder(tenantDb, {
+        tenantId,
+        orderId: order.orderId,
+        actor: `customer:${custId}`,
+        actorRole: 'customer',
+        customerId: custId,
+      }),
+    ).rejects.toBeInstanceOf(OrderConflictError);
+
+    const blockedAudit = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('audit_events')
+        .select(['type'])
+        .where('order_id', '=', order.orderId)
+        .where('type', '=', 'order.customer_cancel_blocked')
+        .execute(),
+    );
+    expect(blockedAudit).toHaveLength(1);
+
+    // Double concurrent sales cancel -> only 1 succeeds, released once, row kept with released_at
+    const [c1, c2] = await Promise.allSettled([
+      cancelOrder(tenantDb, {
+        tenantId,
+        orderId: order.orderId,
+        actor: 'sales:linh',
+        actorRole: 'sales',
+      }),
+      cancelOrder(tenantDb, {
+        tenantId,
+        orderId: order.orderId,
+        actor: 'sales:minh',
+        actorRole: 'sales',
+      }),
+    ]);
+    expect([c1, c2].filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect([c1, c2].filter((r) => r.status === 'rejected')).toHaveLength(1);
+
+    const afterDouble = await tenantDb.withTenant(tenantId, async (trx) => {
+      const inv = await trx
+        .selectFrom('inventory')
+        .select(['reserved'])
+        .where('product_id', '=', prod.productId)
+        .executeTakeFirstOrThrow();
+      const rows = await trx
+        .selectFrom('stock_reservations')
+        .select(['released_at'])
+        .where('order_id', '=', order.orderId)
+        .execute();
+      return { inv, rows };
+    });
+    expect(afterDouble.inv.reserved).toBe(0);
+    expect(afterDouble.rows).toHaveLength(1);
+    expect(afterDouble.rows[0]?.released_at).not.toBeNull();
+
+    // Interleaved approve & cancel across 10 orders
+    const batch = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        createOrderReadyForReview(custId, [
+          {
+            productUnitId: prod.unitIds['bịch']!,
+            qty: 3,
+            unitPriceVnd: 40_000,
+          },
+        ]),
+      ),
+    );
+    for (const o of batch.slice(0, 5)) {
+      await approveOrder(tenantDb, {
+        tenantId,
+        orderId: o.orderId,
+        expectedVersion: o.version,
+        idempotencyKey: `pre-${randomUUID()}`,
+        actor: 'sales:linh',
+      });
+    }
+
+    await Promise.all([
+      ...batch.slice(0, 5).map((o) =>
+        cancelOrder(tenantDb, {
+          tenantId,
+          orderId: o.orderId,
+          actor: 'sales:linh',
+          actorRole: 'sales',
+        }),
+      ),
+      ...batch.slice(5).map((o) =>
+        approveOrder(tenantDb, {
+          tenantId,
+          orderId: o.orderId,
+          expectedVersion: o.version,
+          idempotencyKey: `inter-${randomUUID()}`,
+          actor: 'sales:minh',
+        }),
+      ),
+    ]);
+
+    const invariant = await tenantDb.withTenant(tenantId, async (trx) => {
+      const inv = await trx
+        .selectFrom('inventory')
+        .select(['reserved'])
+        .where('product_id', '=', prod.productId)
+        .executeTakeFirstOrThrow();
+      const sumRes = await sql<{ total: number }>`
+        SELECT COALESCE(SUM(qty), 0)::bigint AS total
+        FROM stock_reservations
+        WHERE product_id = ${prod.productId}::uuid
+          AND warehouse_id = ${warehouseId}::uuid
+          AND released_at IS NULL
+      `.execute(trx);
+      return {
+        reserved: inv.reserved,
+        unreleasedSum: sumRes.rows[0]?.total ?? -1,
+      };
+    });
+    expect(invariant.reserved).toBe(15);
+    expect(invariant.reserved).toBe(invariant.unreleasedSum);
   });
 });
