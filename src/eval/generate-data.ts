@@ -2167,6 +2167,362 @@ export function buildTenantB100Cases(products: ProductDef[]): EvalCase[] {
   return cases;
 }
 
+function buildTenantAHardCases(): EvalCase[] {
+  const cases: EvalCase[] = [];
+  let idx = 1;
+  const pushHard = (
+    tags: string[],
+    messages: string[],
+    lines: EvalCase['expected']['lines'],
+    shouldAsk: boolean,
+    extra?: Pick<EvalCase, 'turns' | 'clarification'>,
+  ) => {
+    const id = `minh-an-hard-${String(idx).padStart(3, '0')}`;
+    idx += 1;
+    cases.push({
+      id,
+      tenant: 'minh-an',
+      source: 'synthetic_hard',
+      tags,
+      customer_id: 'cust-hard',
+      messages,
+      ...extra,
+      expected: {
+        intent: 'order',
+        lines,
+        should_ask: shouldAsk,
+      },
+    });
+  };
+
+  // 20 real-abbreviation & Zalo-style cases on SKUs that have NO alias in catalog
+  // (so disabling tenant abbreviations genuinely hurts search recall)
+  const abbrevHard: Array<[string[], string, string, string, number, string]> =
+    [
+      [
+        ['abbrev_no_alias'],
+        'cho quan 3 chai sr viet quat 750ml nha e',
+        'SR-VIET-QUAT-750ML',
+        'sr viet quat 750ml',
+        3,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'lay c 4 chai sr bac ha 750ml',
+        'SR-BAC-HA-750ML',
+        'sr bac ha 750ml',
+        4,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'ship 2 chai sr chanh day 750ml gap',
+        'SR-CHANH-DAY-750ML',
+        'sr chanh day 750ml',
+        2,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'dat 5 chai sr tao xanh 750ml',
+        'SR-TAO-XANH-750ML',
+        'sr tao xanh 750ml',
+        5,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'gui 3 chai sr oi hong 750ml nha shop',
+        'SR-OI-HONG-750ML',
+        'sr oi hong 750ml',
+        3,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'lay em 2 chai sr nho den 750ml',
+        'SR-NHO-DEN-750ML',
+        'sr nho den 750ml',
+        2,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'cho 4 chai sr khoai mon 750ml',
+        'SR-KHOAI-MON-750ML',
+        'sr khoai mon 750ml',
+        4,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'them 3 chai sr caramel 750ml',
+        'SR-CARAMEL-750ML',
+        'sr caramel 750ml',
+        3,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        '2 chai sr hoa dau biec 750ml nhe',
+        'SR-HOA-DAU-BIEC-750ML',
+        'sr hoa dau biec 750ml',
+        2,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'lay 3 chai sr dua non 750ml',
+        'SR-DUA-NON-750ML',
+        'sr dua non 750ml',
+        3,
+        'chai',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'giao 6 bich tc duong den 1kg',
+        'TOP-TRAN-CHAU-DUONG-DEN-1KG',
+        'tc duong den 1kg',
+        6,
+        'bịch',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'cho chi 4 bich tc khoai mon 1kg nha',
+        'TOP-TRAN-CHAU-KHOAI-MON-1KG',
+        'tc khoai mon 1kg',
+        4,
+        'bịch',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'dat 5 bich tc matcha 1kg',
+        'TOP-TRAN-CHAU-MATCHA-1KG',
+        'tc matcha 1kg',
+        5,
+        'bịch',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'lay 3 bich tc hoa dau biec 1kg',
+        'TOP-TRAN-CHAU-HOA-DAU-BIEC-1KG',
+        'tc hoa dau biec 1kg',
+        3,
+        'bịch',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'shop gui 4 bich tc caramel 1kg',
+        'TOP-TRAN-CHAU-CARAMEL-1KG',
+        'tc caramel 1kg',
+        4,
+        'bịch',
+      ],
+      [
+        ['abbrev_no_alias'],
+        '5 goi td assam 500g nha em',
+        'TEA-TRA-DEN-ASSAM-500G',
+        'td assam 500g',
+        5,
+        'gói',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'lay quan 4 goi td ceylon 500g',
+        'TEA-TRA-DEN-CEYLON-500G',
+        'td ceylon 500g',
+        4,
+        'gói',
+      ],
+      [
+        ['abbrev_no_alias'],
+        '3 goi td so 9 500g',
+        'TEA-TRA-DEN-SO-9-500G',
+        'td so 9 500g',
+        3,
+        'gói',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'cho em 6 goi tl thuong hang 500g',
+        'TEA-TRA-LAI-THUONG-HANG-500G',
+        'tl thuong hang 500g',
+        6,
+        'gói',
+      ],
+      [
+        ['abbrev_no_alias'],
+        'giao 4 goi bs chua yogurt 500g',
+        'POW-BOT-SUA-CHUA-YOGURT-500G',
+        'bs chua yogurt 500g',
+        4,
+        'gói',
+      ],
+    ];
+
+  for (const [tags, msg, sku, query, qty, unit] of abbrevHard) {
+    pushHard(tags, [msg], [{ sku, query, qty, unit }], false);
+  }
+
+  // 10 multi-turn cases (6 add-line, 2 qty-edit, 2 clarification with simulated customer)
+  const addTurnCases: Array<[string, string, EvalCase['expected']['lines']]> = [
+    [
+      'lấy em 5 bịch tc đen',
+      'thêm 2 hũ mứt dâu 1,2kg nữa nha',
+      [
+        { sku: 'TC-DEN-1KG', query: 'tc den', qty: 5, unit: 'bịch' },
+        { sku: 'MUT-DAU-1.2KG', query: 'mut dau 1,2kg', qty: 2, unit: 'hũ' },
+      ],
+    ],
+    [
+      'cho quán 4 gói bột sữa béo 1kg',
+      'bổ sung thêm 3 chai siro đào 2,5kg nhé',
+      [
+        { sku: 'BS-BEO-1KG', query: 'bot sua beo 1kg', qty: 4, unit: 'gói' },
+        { sku: 'SR-DAO-2.5KG', query: 'siro dao 2,5kg', qty: 3, unit: 'chai' },
+      ],
+    ],
+    [
+      'đặt 3 bịch tc trắng 2kg',
+      'lấy thêm 2 gói trà đen đặc biệt 500g giúp chị',
+      [
+        { sku: 'TC-TRANG-2KG', query: 'tc trang 2kg', qty: 3, unit: 'bịch' },
+        {
+          sku: 'TRA-DEN-500G',
+          query: 'tra den dac biet 500g',
+          qty: 2,
+          unit: 'gói',
+        },
+      ],
+    ],
+    [
+      'giao 6 bịch tc hoàng kim 1kg',
+      'thêm 4 gói trà lài lục trà 500g nha em',
+      [
+        {
+          sku: 'TC-HOANGKIM-1KG',
+          query: 'tc hoang kim 1kg',
+          qty: 6,
+          unit: 'bịch',
+        },
+        {
+          sku: 'TRA-LAI-500G',
+          query: 'tra lai luc tra 500g',
+          qty: 4,
+          unit: 'gói',
+        },
+      ],
+    ],
+    [
+      '2 hũ mứt dâu 1,2kg',
+      'à thêm 3 chai sr việt quất 750ml nữa',
+      [
+        { sku: 'MUT-DAU-1.2KG', query: 'mut dau 1,2kg', qty: 2, unit: 'hũ' },
+        {
+          sku: 'SR-VIET-QUAT-750ML',
+          query: 'sr viet quat 750ml',
+          qty: 3,
+          unit: 'chai',
+        },
+      ],
+    ],
+    [
+      '5 bịch tc đen',
+      'thêm 2 gói td assam 500g giúp anh',
+      [
+        { sku: 'TC-DEN-1KG', query: 'tc den', qty: 5, unit: 'bịch' },
+        {
+          sku: 'TEA-TRA-DEN-ASSAM-500G',
+          query: 'td assam 500g',
+          qty: 2,
+          unit: 'gói',
+        },
+      ],
+    ],
+  ];
+
+  for (const [t1, t2, expectedLines] of addTurnCases) {
+    pushHard(['multi_turn'], [t1], expectedLines, false, {
+      turns: [[t1], [t2]],
+    });
+  }
+
+  // 2 multi-turn qty edits while preserving untouched line
+  pushHard(
+    ['multi_turn'],
+    ['5 bịch tc đen và 2 hũ mứt dâu 1,2kg'],
+    [
+      { sku: 'TC-DEN-1KG', query: 'tc den', qty: 8, unit: 'bịch' },
+      { sku: 'MUT-DAU-1.2KG', query: 'mut dau 1,2kg', qty: 2, unit: 'hũ' },
+    ],
+    false,
+    {
+      turns: [
+        ['5 bịch tc đen và 2 hũ mứt dâu 1,2kg'],
+        ['đổi tc đen lên 8 bịch nha em'],
+      ],
+    },
+  );
+
+  pushHard(
+    ['multi_turn'],
+    ['3 gói bột sữa béo 1kg và 2 chai siro đào 2,5kg'],
+    [
+      { sku: 'BS-BEO-1KG', query: 'bot sua beo 1kg', qty: 3, unit: 'gói' },
+      { sku: 'SR-DAO-2.5KG', query: 'siro dao 2,5kg', qty: 5, unit: 'chai' },
+    ],
+    false,
+    {
+      turns: [
+        ['3 gói bột sữa béo 1kg và 2 chai siro đào 2,5kg'],
+        ['sửa siro đào thành 5 chai giúp chị'],
+      ],
+    },
+  );
+
+  // 2 multi-turn clarification cases (turn 1 asks, simulated customer clarifies)
+  pushHard(
+    ['multi_turn', 'ambiguous'],
+    ['lấy 5 bịch tc đen và thêm siro nữa e'],
+    [
+      { sku: 'TC-DEN-1KG', query: 'tc den', qty: 5, unit: 'bịch' },
+      { sku: null, query: 'siro', qty: null, unit: null },
+    ],
+    true,
+    {
+      clarification: {
+        reply: 'cho chị 3 chai siro đào 2,5kg nhé',
+        expected_lines: [
+          { sku: 'TC-DEN-1KG', qty: 5, unit: 'bịch' },
+          { sku: 'SR-DAO-2.5KG', qty: 3, unit: 'chai' },
+        ],
+      },
+    },
+  );
+
+  pushHard(
+    ['multi_turn', 'ambiguous'],
+    ['cho quán 2 hũ mứt dâu 1,2kg với trà nữa nha'],
+    [
+      { sku: 'MUT-DAU-1.2KG', query: 'mut dau 1,2kg', qty: 2, unit: 'hũ' },
+      { sku: null, query: 'trà', qty: null, unit: null },
+    ],
+    true,
+    {
+      clarification: {
+        reply: 'lấy 4 gói trà đen đặc biệt 500g em ơi',
+        expected_lines: [
+          { sku: 'MUT-DAU-1.2KG', qty: 2, unit: 'hũ' },
+          { sku: 'TRA-DEN-500G', qty: 4, unit: 'gói' },
+        ],
+      },
+    },
+  );
+
+  return cases;
+}
+
 export async function generateCatalogsAndInitialEval(rootDir: string): Promise<{
   tenantACount: number;
   tenantBCount: number;
@@ -2198,7 +2554,10 @@ export async function generateCatalogsAndInitialEval(rootDir: string): Promise<{
     'utf8',
   );
 
-  const casesA = buildTenantAFirst100Cases(tenantAProducts);
+  const casesA = [
+    ...buildTenantAFirst100Cases(tenantAProducts),
+    ...buildTenantAHardCases(),
+  ];
   const splitA = deterministicSplit(casesA.map((c) => c.id));
   await writeFile(
     path.join(evalCasesDir, 'minh-an.jsonl'),
