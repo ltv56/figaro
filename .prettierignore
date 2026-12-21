@@ -1,4 +1,5 @@
 dist
+web/dist
 coverage
 pnpm-lock.yaml
 .local

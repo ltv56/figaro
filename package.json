@@ -10,8 +10,10 @@
   },
   "scripts": {
     "dev": "nest start --watch",
-    "build": "nest build",
+    "build": "nest build && pnpm --filter figaro-web build",
     "start": "node dist/main.js",
+    "web:dev": "pnpm --filter figaro-web dev",
+    "web:build": "pnpm --filter figaro-web build",
     "db:migrate": "node dist/db/migrate-cli.js",
     "db:seed": "node dist/db/seed-cli.js",
     "eval:search": "node dist/eval/search-eval.js",
