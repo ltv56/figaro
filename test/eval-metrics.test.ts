@@ -1,6 +1,10 @@
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type { LlmProvider } from '../src/agent/llm-provider.js';
+import {
+  aggregateRuns,
+  measureFullCatalogPromptBaseline,
+} from '../src/eval/experiments.js';
 import type { EvalCase } from '../src/eval/generate-data.js';
 import {
   askedOnRightItem,
@@ -328,5 +332,92 @@ describe('Eval metrics, stratified sampling, and Clopper-Pearson bounds', () => 
     expect(metrics.lineF1).toBe(1);
     expect(metrics.byTag['multi_turn']?.clearExact).toBe(1);
     expect(metrics.bySource['synthetic_hard']?.cases).toBe(1);
+
+    // Verify aggregateRuns computes mean / min / max across multiple runs
+    const run2 = {
+      ...metrics,
+      clearExactOrderRate: 0.5,
+      latencyP50Ms: 100,
+    };
+    const summary = aggregateRuns([metrics, run2]);
+    expect(summary.runs).toBe(2);
+    expect(summary.clearExactOrderRate).toEqual({
+      mean: 0.75,
+      min: 0.5,
+      max: 1,
+    });
+  });
+
+  test('measureFullCatalogPromptBaseline scores accuracy and line F1 alongside token usage', async () => {
+    const cases: EvalCase[] = [
+      {
+        id: 'fc-1',
+        tenant: 'minh-an',
+        source: 'synthetic',
+        tags: ['clear'],
+        customer_id: 'c1',
+        messages: ['5 bịch trân châu đen 1kg'],
+        expected: {
+          intent: 'order',
+          lines: [{ sku: 'TC-DEN-1KG', query: 'tc den', qty: 5, unit: 'bịch' }],
+          should_ask: false,
+        },
+      },
+      {
+        id: 'fc-2',
+        tenant: 'minh-an',
+        source: 'synthetic',
+        tags: ['clear'],
+        customer_id: 'c1',
+        messages: ['2 hũ mứt dâu 1,2kg'],
+        expected: {
+          intent: 'order',
+          lines: [
+            { sku: 'MUT-DAU-1.2KG', query: 'mut dau', qty: 2, unit: 'hũ' },
+          ],
+          should_ask: false,
+        },
+      },
+    ];
+
+    let idx = 0;
+    const fakeProvider: LlmProvider = {
+      model: 'fake-fc',
+      async callStructured() {
+        idx += 1;
+        return {
+          model: 'fake-fc',
+          rawArguments:
+            idx === 1
+              ? {
+                  intent: 'order',
+                  lines: [{ sku: 'TC-DEN-1KG', qty: 5, unit: 'bịch' }],
+                }
+              : {
+                  intent: 'order',
+                  // Hallucinated SKU outside catalog -> must be rejected and counted wrong!
+                  lines: [{ sku: 'FAKE-SKU-999', qty: 2, unit: 'hũ' }],
+                },
+          inputTokens: 1200,
+          cacheHitTokens: 800,
+          outputTokens: 30,
+          latencyMs: 50,
+          costMicroUsd: 100,
+        };
+      },
+    };
+
+    const res = await measureFullCatalogPromptBaseline({
+      catalogCsvPath: path.join(process.cwd(), 'data', 'tenant-a-catalog.csv'),
+      cases,
+      catalogSize: 50,
+      provider: fakeProvider,
+    });
+
+    expect(res.catalogSize).toBe(50);
+    expect(res.measuredCases).toBe(2);
+    expect(res.clearExactOrderRate).toBe(0.5);
+    expect(res.lineF1).toBe(0.5);
+    expect(res.cacheHitTokens).toBe(1600);
   });
 });
