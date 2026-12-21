@@ -1,3 +1,7 @@
+packages:
+  - '.'
+  - 'web'
+
 allowBuilds:
   cpu-features: false
   protobufjs: false
