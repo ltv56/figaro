@@ -18,6 +18,7 @@
     "db:seed": "node dist/db/seed-cli.js",
     "eval:search": "node dist/eval/search-eval.js",
     "eval:pipeline": "node dist/eval/pipeline-eval.js",
+    "eval:experiments": "node dist/eval/experiments.js",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --type-aware",
     "format": "prettier --write .",
