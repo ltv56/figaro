@@ -1052,4 +1052,257 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     expect(found[0]?.productId).toBe(target.product_id);
     expect(found[0]?.aliasMatchType).toBe('customer_exact');
   });
+
+  test('13. multi-turn edits preserve untouched open lines even when AI omits them, support remove, and merge clarifications', async () => {
+    const cust = await createCustomer('0014');
+    const ing1 = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: cust,
+      channel: 'web',
+      channelMessageId: `mt-1-${randomUUID()}`,
+      text: '5 bich tc den',
+      debounceSeconds: 60,
+    });
+    const turn1 = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider(() => ({
+        intent: 'order',
+        lines: [
+          {
+            raw_text: '5 bich tc den',
+            product_query: 'tc den',
+            qty: 5,
+            unit: 'bịch',
+            same_as_last_order: false,
+          },
+        ],
+      })),
+      { tenantId, conversationId: ing1.conversationId },
+    );
+    expect(turn1.status).toBe('processed');
+
+    // Turn 2: customer adds a new item; fake AI forgets line 1 and returns ONLY the new item
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: cust,
+      channel: 'web',
+      channelMessageId: `mt-2-${randomUUID()}`,
+      text: 'them 2 hu mut dau',
+      debounceSeconds: 60,
+    });
+    const turn2 = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider(() => ({
+        intent: 'order',
+        lines: [
+          {
+            raw_text: '2 hu mut dau',
+            product_query: 'mut dau',
+            qty: 2,
+            unit: 'hũ',
+            same_as_last_order: false,
+            operation: 'add',
+          },
+        ],
+      })),
+      { tenantId, conversationId: ing1.conversationId },
+    );
+    expect(turn2.status).toBe('processed');
+    expect(turn2.orderId).toBe(turn1.orderId);
+
+    const afterAdd = await tenantDb.withTenant(tenantId, async (trx) => {
+      const ord = await trx
+        .selectFrom('orders')
+        .select(['status', 'total_vnd'])
+        .where('id', '=', turn1.orderId!)
+        .executeTakeFirstOrThrow();
+      const lines = await trx
+        .selectFrom('order_lines')
+        .innerJoin(
+          'product_units',
+          'product_units.id',
+          'order_lines.product_unit_id',
+        )
+        .innerJoin('products', 'products.id', 'product_units.product_id')
+        .select(['order_lines.line_no', 'products.sku', 'order_lines.qty'])
+        .where('order_lines.order_id', '=', turn1.orderId!)
+        .orderBy('order_lines.line_no', 'asc')
+        .execute();
+      return { ord, lines };
+    });
+    expect(afterAdd.ord.status).toBe('awaiting_customer');
+    expect(afterAdd.lines.map((l) => `${l.sku}x${l.qty}`)).toEqual([
+      'TC-DEN-1KGx5',
+      'MUT-DAU-1.2KGx2',
+    ]);
+    expect(afterAdd.ord.total_vnd).toBe(5 * 42_000 + 2 * 90_000);
+
+    // Turn 3: customer removes line 1
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: cust,
+      channel: 'web',
+      channelMessageId: `mt-3-${randomUUID()}`,
+      text: 'bo tc den giup em',
+      debounceSeconds: 60,
+    });
+    const turn3 = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider(() => ({
+        intent: 'order',
+        lines: [
+          {
+            raw_text: 'bo tc den',
+            qty: null,
+            unit: null,
+            same_as_last_order: false,
+            operation: 'remove',
+            target_line_no: 1,
+          },
+        ],
+      })),
+      { tenantId, conversationId: ing1.conversationId },
+    );
+    expect(turn3.status).toBe('processed');
+
+    const afterRemove = await tenantDb.withTenant(tenantId, async (trx) => {
+      const ord = await trx
+        .selectFrom('orders')
+        .select(['total_vnd'])
+        .where('id', '=', turn1.orderId!)
+        .executeTakeFirstOrThrow();
+      const lines = await trx
+        .selectFrom('order_lines')
+        .innerJoin(
+          'product_units',
+          'product_units.id',
+          'order_lines.product_unit_id',
+        )
+        .innerJoin('products', 'products.id', 'product_units.product_id')
+        .select(['products.sku', 'order_lines.qty'])
+        .where('order_lines.order_id', '=', turn1.orderId!)
+        .orderBy('order_lines.line_no', 'asc')
+        .execute();
+      return { ord, lines };
+    });
+    expect(afterRemove.lines.map((l) => `${l.sku}x${l.qty}`)).toEqual([
+      'MUT-DAU-1.2KGx2',
+    ]);
+    expect(afterRemove.ord.total_vnd).toBe(2 * 90_000);
+
+    // Case 2: clarification turn where AI omits already-resolved line 1 and only resolves asking line 2
+    const custClarify = await createCustomer('0015');
+    const cIng1 = await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custClarify,
+      channel: 'web',
+      channelMessageId: `cl-1-${randomUUID()}`,
+      text: '5 bich tc den va them siro',
+      debounceSeconds: 60,
+    });
+    const cTurn1 = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider((req) => {
+        if (req.purpose === 'extract') {
+          return {
+            intent: 'order',
+            lines: [
+              {
+                raw_text: '5 bich tc den',
+                product_query: 'tc den',
+                qty: 5,
+                unit: 'bịch',
+                same_as_last_order: false,
+              },
+              {
+                raw_text: 'them siro',
+                product_query: 'siro',
+                qty: null,
+                unit: null,
+                same_as_last_order: false,
+              },
+            ],
+          };
+        }
+        return { selections: [{ line_no: 2, selected_product_id: null }] };
+      }),
+      { tenantId, conversationId: cIng1.conversationId },
+    );
+    expect(cTurn1.status).toBe('processed');
+
+    await ingestInboundMessage(tenantDb, appBoss, {
+      tenantId,
+      customerId: custClarify,
+      channel: 'web',
+      channelMessageId: `cl-2-${randomUUID()}`,
+      text: 'siro dao 3 chai',
+      debounceSeconds: 60,
+    });
+    const cTurn2 = await processConversationTurn(
+      tenantDb,
+      makeControlledProvider((req) => {
+        if (req.purpose === 'extract') {
+          return {
+            intent: 'order',
+            lines: [
+              {
+                raw_text: 'siro dao 3 chai',
+                product_query: 'siro dao',
+                qty: 3,
+                unit: 'chai',
+                same_as_last_order: false,
+                operation: 'update',
+                target_line_no: 2,
+              },
+            ],
+          };
+        }
+        const payload = JSON.parse(req.messages[1]!.content) as {
+          lines: Array<{
+            line_no: number;
+            candidates: Array<{ id: string; name: string }>;
+          }>;
+        };
+        const peach = payload.lines[0]!.candidates.find((c) =>
+          c.name.toLowerCase().includes('đào'),
+        );
+        return {
+          selections: [
+            {
+              line_no: payload.lines[0]!.line_no,
+              selected_product_id: peach?.id ?? null,
+            },
+          ],
+        };
+      }),
+      { tenantId, conversationId: cIng1.conversationId },
+    );
+    expect(cTurn2.status).toBe('processed');
+
+    const clarified = await tenantDb.withTenant(tenantId, async (trx) => {
+      const ord = await trx
+        .selectFrom('orders')
+        .select(['status'])
+        .where('id', '=', cTurn1.orderId!)
+        .executeTakeFirstOrThrow();
+      const lines = await trx
+        .selectFrom('order_lines')
+        .innerJoin(
+          'product_units',
+          'product_units.id',
+          'order_lines.product_unit_id',
+        )
+        .innerJoin('products', 'products.id', 'product_units.product_id')
+        .select(['products.sku', 'order_lines.qty'])
+        .where('order_lines.order_id', '=', cTurn1.orderId!)
+        .orderBy('order_lines.line_no', 'asc')
+        .execute();
+      return { ord, lines };
+    });
+    expect(clarified.ord.status).toBe('awaiting_customer');
+    expect(clarified.lines).toHaveLength(2);
+    expect(clarified.lines[0]?.sku).toBe('TC-DEN-1KG');
+    expect(clarified.lines[0]?.qty).toBe(5);
+    expect(clarified.lines[1]?.qty).toBe(3);
+  });
 });

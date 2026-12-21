@@ -2,13 +2,28 @@ import { z } from 'zod';
 
 // Strictly no price fields in either AI schema (Invariant 5)
 
-export const ExtractedLineSchema = z.object({
-  raw_text: z.string().trim().min(1),
-  product_query: z.string().trim().min(1),
-  qty: z.number().int().positive().nullable().catch(null),
-  unit: z.string().trim().min(1).nullable().catch(null),
-  same_as_last_order: z.boolean().default(false),
-});
+export const ExtractedLineSchema = z
+  .object({
+    raw_text: z.string().trim().min(1),
+    product_query: z.string().trim().min(1).nullable().optional(),
+    qty: z.number().int().positive().nullable().catch(null),
+    unit: z.string().trim().min(1).nullable().catch(null),
+    same_as_last_order: z.boolean().default(false),
+    operation: z.enum(['add', 'update', 'remove']).optional(),
+    target_line_no: z.number().int().positive().nullable().optional(),
+  })
+  .superRefine((line, ctx) => {
+    if (
+      line.operation !== 'remove' &&
+      (!line.product_query || line.product_query.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['product_query'],
+        message: 'product_query is required unless operation is remove',
+      });
+    }
+  });
 
 export const ExtractOrderSchema = z.object({
   intent: z.enum(['order', 'non_order', 'modify_or_cancel']),

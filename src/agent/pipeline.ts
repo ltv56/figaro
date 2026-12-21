@@ -36,7 +36,12 @@ export interface TenantMatchingSettings {
 export interface OpenOrderContextLine {
   lineNo: number;
   rawText: string;
+  productQuery?: string | null;
   status: string;
+  productId?: string | null;
+  productUnitId?: string | null;
+  unitPriceVnd?: number | null;
+  score?: number | null;
   selectedProductName?: string;
   qty: number | null;
   unitName: string | null;
@@ -116,7 +121,9 @@ const EXTRACT_SYSTEM_PROMPT = [
   '- qty: số nguyên dương; nếu thiếu hoặc mơ hồ ("vài", "chục", "nửa thùng", "ít") thì đặt null, KHÔNG tự điền 1',
   '- unit: đơn vị tính khách ghi (bịch, gói, thùng, hũ, chai, cây, lốc, can, bao...) hoặc null nếu không ghi',
   '- same_as_last_order: true nếu khách nói "như lần trước", "giống đơn cũ", ngược lại false.',
-  'Nếu open_order_lines có mặt (lượt hỏi lại), hãy gộp thông tin khách vừa trả lời với các dòng đang mở.',
+  'Nếu open_order_lines có mặt (lượt hỏi lại hoặc khách sửa/thêm món vào đơn đang mở):',
+  '- Đặt operation là "add" (thêm món mới), "update" (sửa số lượng/đơn vị hoặc trả lời làm rõ cho một dòng đang mở, kèm target_line_no), hoặc "remove" (bỏ dòng, kèm target_line_no).',
+  '- Chỉ cần trả các dòng mới/được sửa/được bỏ; các dòng đang mở khác sẽ tự động được giữ nguyên.',
 ].join('\n');
 
 const EXTRACT_TOOL: LlmToolSpec = {
@@ -136,18 +143,14 @@ const EXTRACT_TOOL: LlmToolSpec = {
           type: 'object',
           properties: {
             raw_text: { type: 'string' },
-            product_query: { type: 'string' },
+            product_query: { type: ['string', 'null'] },
             qty: { type: ['integer', 'null'] },
             unit: { type: ['string', 'null'] },
             same_as_last_order: { type: 'boolean' },
+            operation: { type: 'string', enum: ['add', 'update', 'remove'] },
+            target_line_no: { type: ['integer', 'null'] },
           },
-          required: [
-            'raw_text',
-            'product_query',
-            'qty',
-            'unit',
-            'same_as_last_order',
-          ],
+          required: ['raw_text', 'qty', 'unit', 'same_as_last_order'],
         },
       },
     },
@@ -319,7 +322,15 @@ export async function runMatchingPipeline(
 ): Promise<PipelineResult> {
   const extractUserPayload = JSON.stringify({
     customer_messages: input.messages,
-    open_order_lines: input.openOrderLines ?? [],
+    open_order_lines: (input.openOrderLines ?? []).map((l) => ({
+      lineNo: l.lineNo,
+      rawText: l.rawText,
+      status: l.status,
+      selectedProductName: l.selectedProductName,
+      qty: l.qty,
+      unitName: l.unitName,
+      candidateChoices: l.candidateChoices,
+    })),
   });
 
   const extractedRes = await callAndValidateWithOneRetry<ExtractOrderOutput>({
@@ -392,15 +403,19 @@ export async function runMatchingPipeline(
   for (let i = 0; i < extracted.lines.length; i++) {
     const line = extracted.lines[i]!;
     const lineNo = i + 1;
-    let candidates = await withDb(input, (trx) =>
-      searchProducts(trx, {
-        tenantId: input.tenantId,
-        customerId: input.customerId,
-        query: line.product_query,
-        abbreviations: input.settings.abbreviations,
-        limit: 10,
-      }),
-    );
+    const query = line.product_query ?? '';
+    let candidates: SearchCandidate[] =
+      query.length > 0
+        ? await withDb(input, (trx) =>
+            searchProducts(trx, {
+              tenantId: input.tenantId,
+              customerId: input.customerId,
+              query,
+              abbreviations: input.settings.abbreviations,
+              limit: 10,
+            }),
+          )
+        : [];
 
     // Bring last-order products to top on ties when customer said "như lần trước"
     if (line.same_as_last_order && lastOrderProductIds.size > 0) {
@@ -428,7 +443,8 @@ export async function runMatchingPipeline(
       line,
       candidates,
       directSelectedProductId: isUniqueAlias ? top.productId : null,
-      needsAiSelect: !isUniqueAlias && candidates.length > 0,
+      needsAiSelect:
+        line.operation !== 'remove' && !isUniqueAlias && candidates.length > 0,
     });
   }
 
@@ -504,15 +520,35 @@ export async function runMatchingPipeline(
     }
   }
 
-  // Score every line (including exact alias matches!) and price accepted lines from server price_list
-  const processedLines: ProcessedOrderLine[] = [];
-  let totalVnd = 0;
-  let needsAsk = false;
+  // Score every non-remove line (including exact alias matches!) and price accepted lines from server price_list
+  const turnActions: Array<
+    | {
+        kind: 'remove';
+        targetLineNo: number | null;
+        matchedProductId: string | null;
+      }
+    | {
+        kind: 'upsert';
+        operation: 'add' | 'update' | undefined;
+        targetLineNo: number | null;
+        line: ProcessedOrderLine;
+      }
+  > = [];
 
   for (const ctx of lineContexts) {
+    if (ctx.line.operation === 'remove') {
+      turnActions.push({
+        kind: 'remove',
+        targetLineNo: ctx.line.target_line_no ?? null,
+        matchedProductId: ctx.candidates[0]?.productId ?? null,
+      });
+      continue;
+    }
+
+    const query = ctx.line.product_query ?? ctx.line.raw_text;
     const selectedProductId = selectedByLineNo.get(ctx.lineNo) ?? null;
     const scored = scoreLineConfidence({
-      query: ctx.line.product_query,
+      query,
       candidates: ctx.candidates,
       selectedProductId,
       requestedUnit: ctx.line.unit,
@@ -549,40 +585,219 @@ export async function runMatchingPipeline(
           reason: `missing_price:${selectedCand?.sku ?? selectedProductId}:${input.customerTier}`,
         };
       }
-      totalVnd += unitPriceVnd * ctx.line.qty;
+    }
+
+    turnActions.push({
+      kind: 'upsert',
+      operation: ctx.line.operation,
+      targetLineNo: ctx.line.target_line_no ?? null,
+      line: {
+        lineNo: ctx.lineNo,
+        rawText: ctx.line.raw_text,
+        productQuery: query,
+        productId: selectedCand?.productId ?? null,
+        productName: selectedCand?.name ?? null,
+        productUnitId: scored.resolvedUnit?.id ?? null,
+        unitName: scored.resolvedUnit?.unitName ?? ctx.line.unit,
+        qty: ctx.line.qty,
+        unitPriceVnd,
+        score: scored.score,
+        decision: scored.decision,
+        reasons: scored.reasons,
+        topChoices: scored.topChoices,
+      },
+    });
+  }
+
+  // Merge turn actions with existing open order lines so untouched lines are never lost if the AI omits them
+  const finalLines = mergeTurnActionsWithOpenOrder(
+    input.openOrderLines ?? [],
+    turnActions,
+  );
+
+  if (finalLines.length === 0) {
+    return {
+      outcome: 'handoff_sales',
+      intent: 'order',
+      reason: 'all_lines_removed',
+    };
+  }
+
+  let totalVnd = 0;
+  let needsAsk = false;
+  for (const l of finalLines) {
+    if (
+      l.decision === 'auto_accept' &&
+      l.unitPriceVnd !== null &&
+      l.qty !== null
+    ) {
+      totalVnd += l.unitPriceVnd * l.qty;
     } else {
       needsAsk = true;
     }
-
-    processedLines.push({
-      lineNo: ctx.lineNo,
-      rawText: ctx.line.raw_text,
-      productQuery: ctx.line.product_query,
-      productId: selectedCand?.productId ?? null,
-      productName: selectedCand?.name ?? null,
-      productUnitId: scored.resolvedUnit?.id ?? null,
-      unitName: scored.resolvedUnit?.unitName ?? ctx.line.unit,
-      qty: ctx.line.qty,
-      unitPriceVnd,
-      score: scored.score,
-      decision: scored.decision,
-      reasons: scored.reasons,
-      topChoices: scored.topChoices,
-    });
   }
 
   if (needsAsk) {
     return {
       outcome: 'ask_customer',
       intent: 'order',
-      lines: processedLines,
+      lines: finalLines,
     };
   }
 
   return {
     outcome: 'draft_ready',
     intent: 'order',
-    lines: processedLines,
+    lines: finalLines,
     totalVnd,
   };
+}
+
+function openLineToProcessed(l: OpenOrderContextLine): ProcessedOrderLine {
+  const isResolved =
+    (l.status === 'auto_accept' || l.status === 'sales_edited') &&
+    l.productUnitId !== undefined &&
+    l.productUnitId !== null &&
+    l.unitPriceVnd !== undefined &&
+    l.unitPriceVnd !== null &&
+    l.qty !== null;
+  return {
+    lineNo: l.lineNo,
+    rawText: l.rawText,
+    productQuery: l.productQuery ?? l.rawText,
+    productId: l.productId ?? null,
+    productName: l.selectedProductName ?? null,
+    productUnitId: l.productUnitId ?? null,
+    unitName: l.unitName,
+    qty: l.qty,
+    unitPriceVnd: l.unitPriceVnd ?? null,
+    score: l.score ?? (isResolved ? 1 : 0),
+    decision: isResolved
+      ? 'auto_accept'
+      : l.status === 'ask_open'
+        ? 'ask_open'
+        : 'ask_choices',
+    reasons: [],
+    topChoices: (l.candidateChoices ?? []).map((c) => ({
+      productId: c.productId,
+      sku: '',
+      name: c.name,
+      nameNorm: '',
+      category: null,
+      wordSimilarity: 0,
+      similarity: 0,
+      accentedScore: 0,
+      aliasMatchType: 'none',
+      specMatch: 'none',
+      productSpecs: [],
+      diacriticsAmbiguous: false,
+      units: [],
+    })),
+  };
+}
+
+function mergeTurnActionsWithOpenOrder(
+  openOrderLines: OpenOrderContextLine[],
+  actions: Array<
+    | {
+        kind: 'remove';
+        targetLineNo: number | null;
+        matchedProductId: string | null;
+      }
+    | {
+        kind: 'upsert';
+        operation: 'add' | 'update' | undefined;
+        targetLineNo: number | null;
+        line: ProcessedOrderLine;
+      }
+  >,
+): ProcessedOrderLine[] {
+  if (openOrderLines.length === 0) {
+    return actions
+      .filter(
+        (a): a is Extract<typeof a, { kind: 'upsert' }> => a.kind === 'upsert',
+      )
+      .map((a, idx) => ({ ...a.line, lineNo: idx + 1 }));
+  }
+
+  const slots: Array<{
+    origLineNo: number | null;
+    removed: boolean;
+    line: ProcessedOrderLine;
+  }> = openOrderLines.map((l) => ({
+    origLineNo: l.lineNo,
+    removed: false,
+    line: openLineToProcessed(l),
+  }));
+
+  for (const act of actions) {
+    if (act.kind === 'remove') {
+      const idx =
+        act.targetLineNo !== null
+          ? slots.findIndex(
+              (s) => !s.removed && s.origLineNo === act.targetLineNo,
+            )
+          : act.matchedProductId !== null
+            ? slots.findIndex(
+                (s) => !s.removed && s.line.productId === act.matchedProductId,
+              )
+            : -1;
+      if (idx >= 0) {
+        slots[idx]!.removed = true;
+      }
+      continue;
+    }
+
+    // 1. Explicit target_line_no match
+    if (act.targetLineNo !== null) {
+      const idx = slots.findIndex(
+        (s) => !s.removed && s.origLineNo === act.targetLineNo,
+      );
+      if (idx >= 0) {
+        slots[idx]!.line = act.line;
+        continue;
+      }
+    }
+
+    // 2. Match existing line with same productId (e.g., qty edit or AI repeating an unchanged line)
+    if (act.line.productId !== null) {
+      const sameProdIdx = slots.findIndex(
+        (s) => !s.removed && s.line.productId === act.line.productId,
+      );
+      if (sameProdIdx >= 0) {
+        slots[sameProdIdx]!.line = act.line;
+        continue;
+      }
+
+      // 3. Match an unresolved asking line whose candidateChoices contained this productId
+      const choiceIdx = slots.findIndex(
+        (s) =>
+          !s.removed &&
+          s.line.decision !== 'auto_accept' &&
+          s.line.topChoices.some((c) => c.productId === act.line.productId),
+      );
+      if (choiceIdx >= 0) {
+        slots[choiceIdx]!.line = act.line;
+        continue;
+      }
+    }
+
+    // 4. Explicit update with a single unresolved line
+    if (act.operation === 'update') {
+      const unresolved = slots.filter(
+        (s) => !s.removed && s.line.decision !== 'auto_accept',
+      );
+      if (unresolved.length === 1) {
+        unresolved[0]!.line = act.line;
+        continue;
+      }
+    }
+
+    // 5. Otherwise append as a new line
+    slots.push({ origLineNo: null, removed: false, line: act.line });
+  }
+
+  return slots
+    .filter((s) => !s.removed)
+    .map((s, idx) => ({ ...s.line, lineNo: idx + 1 }));
 }
