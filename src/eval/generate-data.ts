@@ -899,10 +899,19 @@ export function buildTenantBProducts(): ProductDef[] {
 export interface EvalCase {
   id: string;
   tenant: string;
-  source: 'synthetic' | 'human';
+  source: 'synthetic' | 'synthetic_hard' | 'human';
   tags: string[];
   customer_id: string;
   messages: string[];
+  turns?: string[][];
+  clarification?: {
+    reply: string;
+    expected_lines: Array<{
+      sku: string;
+      qty: number;
+      unit: string | null;
+    }>;
+  };
   expected: {
     intent: 'order' | 'non_order' | 'modify_or_cancel';
     lines: Array<{

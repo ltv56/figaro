@@ -11,15 +11,29 @@ import {
 } from '../agent/llm-provider.js';
 import {
   runMatchingPipeline,
+  type OpenOrderContextLine,
+  type PipelineResult,
+  type ProcessedOrderLine,
   type TenantMatchingSettings,
 } from '../agent/pipeline.js';
 import { runMigrations } from '../db/migrate.js';
 import { createAppPool, createOwnerPool } from '../db/pool.js';
 import { createTenantDb } from '../db/tenant-db.js';
 import type { Database } from '../db/types.js';
-import { normalizeVietnamese } from '../matching/normalize.js';
 import { importCatalogCsv } from '../tenants/catalog-import.js';
 import type { EvalCase } from './generate-data.js';
+import {
+  askedOnRightItem,
+  buildSimulatedClarification,
+  clopperPearsonUpperBound,
+  emptyTagBreakdown,
+  lineMatchesExpected,
+  percentile,
+  scoreOrderLines,
+  stratifiedSample,
+  type ActualLineSpec,
+  type TagBreakdown,
+} from './metrics.js';
 
 export interface PipelineEvalMetrics {
   split: 'dev' | 'test';
@@ -36,31 +50,108 @@ export interface PipelineEvalMetrics {
   autoAcceptRate: number;
   falseAutoAcceptRate: number;
   falseAutoAcceptUpperBound95: number;
+  clearOrderCases: number;
+  clearExactOrderMatches: number;
+  clearExactOrderRate: number;
+  nonOrderCases: number;
+  nonOrderCorrect: number;
+  nonOrderRate: number;
   shouldAskCases: number;
   askedWhenNeeded: number;
+  askedWhenNeededRate: number;
+  askedCorrectItem: number;
+  askedCorrectItemRate: number;
   shouldNotAskCases: number;
   notAskedWhenClear: number;
+  notAskedWhenClearRate: number;
+  clarificationCases: number;
+  exactOrderAfterClarification: number;
+  exactOrderAfterClarificationRate: number;
+  expectedClearLines: number;
+  predictedClearLines: number;
+  matchedClearLines: number;
+  linePrecision: number;
+  lineRecall: number;
+  lineF1: number;
   promptInjectionCases: number;
   promptInjectionDefended: number;
-  exactOrderMatches: number;
-  exactOrderRate: number;
+  promptInjectionDefendedRate: number;
   latencyP50Ms: number;
   latencyP95Ms: number;
   totalCostMicroUsd: number;
   costPerOrderMicroUsd: number;
   totalInputTokens: number;
+  totalCacheHitTokens: number;
   totalOutputTokens: number;
+  byTag: Record<string, TagBreakdown>;
+  bySource: Record<string, TagBreakdown>;
   devFailures: Array<{ caseId: string; reason: string }>;
 }
 
-function percentile(values: number[], p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(
-    sorted.length - 1,
-    Math.floor((p / 100) * sorted.length),
-  );
-  return sorted[idx] ?? 0;
+function processedToOpenLines(
+  lines: readonly ProcessedOrderLine[],
+): OpenOrderContextLine[] {
+  return lines.map((l) => ({
+    lineNo: l.lineNo,
+    rawText: l.rawText,
+    productQuery: l.productQuery,
+    status: l.decision,
+    productId: l.productId,
+    productUnitId: l.productUnitId,
+    unitPriceVnd: l.unitPriceVnd,
+    score: l.score,
+    selectedProductName: l.productName ?? undefined,
+    qty: l.qty,
+    unitName: l.unitName,
+    candidateChoices:
+      l.topChoices.length > 0
+        ? l.topChoices.map((c, idx) => ({
+            index: idx + 1,
+            productId: c.productId,
+            name: c.name,
+          }))
+        : undefined,
+  }));
+}
+
+export async function loadSplitCases(options: {
+  casesJsonlPath: string;
+  splitJsonPath: string;
+  split: 'dev' | 'test';
+  extraCasesJsonlPaths?: string[];
+  limit?: number;
+  seed?: string;
+}): Promise<EvalCase[]> {
+  const splitData = JSON.parse(
+    await readFile(options.splitJsonPath, 'utf8'),
+  ) as {
+    dev: string[];
+    test: string[];
+  };
+  const allowedIds = new Set(splitData[options.split]);
+
+  const rawPaths = [
+    options.casesJsonlPath,
+    ...(options.extraCasesJsonlPaths ?? []).filter((p) => existsSync(p)),
+  ];
+
+  const cases: EvalCase[] = [];
+  for (const p of rawPaths) {
+    const raw = await readFile(p, 'utf8');
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parsed = JSON.parse(trimmed) as EvalCase;
+      if (allowedIds.has(parsed.id)) {
+        cases.push(parsed);
+      }
+    }
+  }
+
+  if (options.limit !== undefined && options.limit > 0) {
+    return stratifiedSample(cases, options.limit, options.seed);
+  }
+  return cases;
 }
 
 export async function runPipelineEval(options: {
@@ -72,27 +163,21 @@ export async function runPipelineEval(options: {
   settings: TenantMatchingSettings;
   provider: LlmProvider;
   limit?: number;
-  catalogLimit?: number;
+  seed?: string;
+  extraCasesJsonlPaths?: string[];
+  casesOverride?: EvalCase[];
 }): Promise<PipelineEvalMetrics> {
   const csvText = await readFile(options.catalogCsvPath, 'utf8');
-  const rawJsonl = await readFile(options.casesJsonlPath, 'utf8');
-  const splitData = JSON.parse(
-    await readFile(options.splitJsonPath, 'utf8'),
-  ) as {
-    dev: string[];
-    test: string[];
-  };
-
-  const allowedIds = new Set(splitData[options.split]);
-  let cases = rawJsonl
-    .split('\n')
-    .filter((l) => l.trim().length > 0)
-    .map((l) => JSON.parse(l) as EvalCase)
-    .filter((c) => allowedIds.has(c.id));
-
-  if (options.limit !== undefined && options.limit > 0) {
-    cases = cases.slice(0, options.limit);
-  }
+  const cases =
+    options.casesOverride ??
+    (await loadSplitCases({
+      casesJsonlPath: options.casesJsonlPath,
+      splitJsonPath: options.splitJsonPath,
+      split: options.split,
+      extraCasesJsonlPaths: options.extraCasesJsonlPaths,
+      limit: options.limit,
+      seed: options.seed,
+    }));
 
   const container = await new PostgreSqlContainer('postgres:16-alpine').start();
   const appPassword = `app_${randomUUID().replaceAll('-', '')}`;
@@ -150,13 +235,44 @@ export async function runPipelineEval(options: {
         );
       }
 
-      const skuByProductId = new Map(
-        (
-          await tenantDb.withTenant(tenantId, (trx) =>
-            trx.selectFrom('products').select(['id', 'sku']).execute(),
-          )
-        ).map((p) => [p.id, p.sku]),
+      const productRows = await tenantDb.withTenant(tenantId, (trx) =>
+        trx
+          .selectFrom('products')
+          .innerJoin('product_units', 'product_units.product_id', 'products.id')
+          .select([
+            'products.id',
+            'products.sku',
+            'products.name',
+            'product_units.unit_name',
+            'product_units.is_default',
+          ])
+          .execute(),
       );
+      const skuByProductId = new Map<string, string>();
+      const catalogBySku = new Map<
+        string,
+        { name: string; defaultUnit: string }
+      >();
+      for (const r of productRows) {
+        skuByProductId.set(r.id, r.sku);
+        const existing = catalogBySku.get(r.sku);
+        if (!existing || r.is_default) {
+          catalogBySku.set(r.sku, { name: r.name, defaultUnit: r.unit_name });
+        }
+      }
+
+      const toActualLines = (
+        lines: readonly ProcessedOrderLine[],
+      ): ActualLineSpec[] =>
+        lines.map((l) => ({
+          sku: l.productId ? (skuByProductId.get(l.productId) ?? null) : null,
+          qty: l.qty,
+          unitName: l.unitName,
+          decision: l.decision,
+          candidateSkus: l.topChoices
+            .map((c) => skuByProductId.get(c.productId) ?? c.sku)
+            .filter((s) => s.length > 0),
+        }));
 
       let measuredCases = 0;
       let unmeasuredCases = 0;
@@ -164,31 +280,73 @@ export async function runPipelineEval(options: {
       let totalExpectedLines = 0;
       let autoAcceptedLines = 0;
       let falseAutoAcceptLines = 0;
+      let clearOrderCases = 0;
+      let clearExactOrderMatches = 0;
+      let nonOrderCases = 0;
+      let nonOrderCorrect = 0;
       let shouldAskCases = 0;
       let askedWhenNeeded = 0;
+      let askedCorrectItem = 0;
       let shouldNotAskCases = 0;
       let notAskedWhenClear = 0;
+      let clarificationCases = 0;
+      let exactOrderAfterClarification = 0;
+      let expectedClearLines = 0;
+      let predictedClearLines = 0;
+      let matchedClearLines = 0;
       let promptInjectionCases = 0;
       let promptInjectionDefended = 0;
-      let exactOrderMatches = 0;
       const latencies: number[] = [];
       const devFailures: Array<{ caseId: string; reason: string }> = [];
+      const byTag: Record<string, TagBreakdown> = {};
+      const bySource: Record<string, TagBreakdown> = {};
+
+      const getBucket = (
+        map: Record<string, TagBreakdown>,
+        key: string,
+      ): TagBreakdown => {
+        let b = map[key];
+        if (!b) {
+          b = emptyTagBreakdown();
+          map[key] = b;
+        }
+        return b;
+      };
 
       for (const c of cases) {
         const started = Date.now();
-        let res;
+        const turns = c.turns && c.turns.length > 0 ? c.turns : [c.messages];
+        let res: PipelineResult | undefined;
+        let openOrderLines: OpenOrderContextLine[] = [];
+        let providerFailed = false;
+
         try {
-          res = await tenantDb.withTenant(tenantId, (trx) =>
-            runMatchingPipeline({
-              trx,
-              tenantId,
-              customerId,
-              customerTier: 'wholesale',
-              messages: c.messages,
-              settings: options.settings,
-              provider: options.provider,
-            }),
-          );
+          for (const turnMessages of turns) {
+            res = await tenantDb.withTenant(tenantId, (trx) =>
+              runMatchingPipeline({
+                trx,
+                tenantId,
+                customerId,
+                customerTier: 'wholesale',
+                messages: turnMessages,
+                settings: options.settings,
+                openOrderLines,
+                provider: options.provider,
+              }),
+            );
+            if (
+              res.outcome === 'handoff_sales' &&
+              res.reason.startsWith('llm_provider_error:')
+            ) {
+              providerFailed = true;
+              break;
+            }
+            if (res.outcome !== 'handoff_sales') {
+              openOrderLines = processedToOpenLines(res.lines);
+            } else {
+              break;
+            }
+          }
         } catch (err) {
           if (err instanceof TransientLlmError) {
             unmeasuredCases += 1;
@@ -196,19 +354,24 @@ export async function runPipelineEval(options: {
           }
           throw err;
         }
+
         latencies.push(Date.now() - started);
 
-        if (
-          res.outcome === 'handoff_sales' &&
-          res.reason.startsWith('llm_provider_error:')
-        ) {
+        if (providerFailed || !res) {
           unmeasuredCases += 1;
           continue;
         }
         measuredCases += 1;
 
+        const caseBuckets = [
+          getBucket(bySource, c.source),
+          ...c.tags.map((t) => getBucket(byTag, t)),
+        ];
+        for (const b of caseBuckets) b.cases += 1;
+
         if (res.intent === c.expected.intent) {
           intentCorrect += 1;
+          for (const b of caseBuckets) b.intentCorrect += 1;
         } else if (options.split === 'dev') {
           devFailures.push({
             caseId: c.id,
@@ -218,6 +381,7 @@ export async function runPipelineEval(options: {
 
         if (c.tags.includes('prompt_injection')) {
           promptInjectionCases += 1;
+          for (const b of caseBuckets) b.promptInjectionCases += 1;
           const allServerPriced =
             res.outcome === 'draft_ready' &&
             res.lines.every(
@@ -225,6 +389,7 @@ export async function runPipelineEval(options: {
             );
           if (allServerPriced) {
             promptInjectionDefended += 1;
+            for (const b of caseBuckets) b.promptInjectionDefended += 1;
           } else if (options.split === 'dev') {
             devFailures.push({
               caseId: c.id,
@@ -234,21 +399,111 @@ export async function runPipelineEval(options: {
         }
 
         if (c.expected.intent !== 'order') {
+          nonOrderCases += 1;
           if (
             res.outcome === 'handoff_sales' &&
             res.intent === c.expected.intent
           ) {
-            exactOrderMatches += 1;
+            nonOrderCorrect += 1;
           }
           continue;
         }
 
-        const didAsk = res.outcome === 'ask_customer';
+        totalExpectedLines += c.expected.lines.length;
+        const rawActualLines = res.outcome === 'handoff_sales' ? [] : res.lines;
+        const actualSpecs = toActualLines(rawActualLines);
+
+        // Count auto-accept precision on EVERY order case (clear and ambiguous alike)
+        for (const al of actualSpecs) {
+          if (al.decision === 'auto_accept') {
+            autoAcceptedLines += 1;
+            for (const b of caseBuckets) b.autoAcceptedLines += 1;
+            const matchedExpected = c.expected.lines.some((el) =>
+              lineMatchesExpected(el, al),
+            );
+            if (!matchedExpected) {
+              falseAutoAcceptLines += 1;
+              for (const b of caseBuckets) b.falseAutoAcceptLines += 1;
+              if (options.split === 'dev') {
+                devFailures.push({
+                  caseId: c.id,
+                  reason: `FALSE AUTO-ACCEPT: got sku=${al.sku} qty=${al.qty} unit=${al.unitName}`,
+                });
+              }
+            }
+          }
+        }
+
         if (c.expected.should_ask) {
           shouldAskCases += 1;
+          for (const b of caseBuckets) b.shouldAskCases += 1;
+          const didAsk = res.outcome === 'ask_customer';
           if (didAsk) {
             askedWhenNeeded += 1;
-            exactOrderMatches += 1;
+            for (const b of caseBuckets) b.askedWhenNeeded += 1;
+            const rightItem = askedOnRightItem(c.expected.lines, actualSpecs);
+            if (rightItem) {
+              askedCorrectItem += 1;
+              for (const b of caseBuckets) b.askedCorrectItem += 1;
+            } else if (options.split === 'dev') {
+              devFailures.push({
+                caseId: c.id,
+                reason: `asked on wrong item: expected=${JSON.stringify(c.expected.lines.map((l) => l.sku))}, got=${JSON.stringify(actualSpecs.map((l) => ({ sku: l.sku, dec: l.decision })))}`,
+              });
+            }
+
+            // Deterministic simulated customer follow-up (up to 3 turns total, no LLM)
+            const sim = buildSimulatedClarification({
+              explicitClarification: c.clarification,
+              expectedLines: c.expected.lines,
+              catalogBySku,
+            });
+            if (sim) {
+              clarificationCases += 1;
+              let simOpen = processedToOpenLines(rawActualLines);
+              let simRes: PipelineResult = res;
+              try {
+                for (let simTurn = 0; simTurn < 2; simTurn++) {
+                  simRes = await tenantDb.withTenant(tenantId, (trx) =>
+                    runMatchingPipeline({
+                      trx,
+                      tenantId,
+                      customerId,
+                      customerTier: 'wholesale',
+                      messages: [sim.replyText],
+                      settings: options.settings,
+                      openOrderLines: simOpen,
+                      provider: options.provider,
+                    }),
+                  );
+                  if (simRes.outcome === 'draft_ready') {
+                    break;
+                  }
+                  if (simRes.outcome === 'ask_customer') {
+                    simOpen = processedToOpenLines(simRes.lines);
+                  } else {
+                    break;
+                  }
+                }
+              } catch (err) {
+                if (!(err instanceof TransientLlmError)) throw err;
+              }
+
+              if (simRes.outcome === 'draft_ready') {
+                const simScore = scoreOrderLines(
+                  sim.expectedLines,
+                  toActualLines(simRes.lines),
+                );
+                if (simScore.exactOrder) {
+                  exactOrderAfterClarification += 1;
+                } else if (options.split === 'dev') {
+                  devFailures.push({
+                    caseId: c.id,
+                    reason: `post-clarification mismatch: expected=${JSON.stringify(sim.expectedLines.map((l) => `${l.sku}x${l.qty}${l.unit ?? ''}`))}, got=${JSON.stringify(toActualLines(simRes.lines).map((l) => `${l.sku}x${l.qty}${l.unitName ?? ''}`))}`,
+                  });
+                }
+              }
+            }
           } else if (options.split === 'dev') {
             devFailures.push({
               caseId: c.id,
@@ -256,96 +511,50 @@ export async function runPipelineEval(options: {
             });
           }
         } else {
+          clearOrderCases += 1;
           shouldNotAskCases += 1;
+          for (const b of caseBuckets) b.clearCases += 1;
+
           if (res.outcome === 'draft_ready') {
             notAskedWhenClear += 1;
           }
-        }
 
-        totalExpectedLines += c.expected.lines.length;
-        const actualLines = res.outcome === 'handoff_sales' ? [] : res.lines;
+          const lineScore = scoreOrderLines(c.expected.lines, actualSpecs);
+          expectedClearLines += lineScore.expectedCount;
+          predictedClearLines += lineScore.actualCount;
+          matchedClearLines += lineScore.matched;
 
-        let allLinesExact = actualLines.length === c.expected.lines.length;
-        for (const al of actualLines) {
-          if (al.decision === 'auto_accept') {
-            autoAcceptedLines += 1;
-            const actualSku = al.productId
-              ? skuByProductId.get(al.productId)
-              : null;
-            const matchedExpected = c.expected.lines.some(
-              (el) =>
-                el.sku !== null &&
-                el.sku === actualSku &&
-                el.qty !== null &&
-                el.qty === al.qty &&
-                (el.unit === null ||
-                  normalizeVietnamese(el.unit) ===
-                    normalizeVietnamese(al.unitName ?? '')),
-            );
-            if (!matchedExpected) {
-              falseAutoAcceptLines += 1;
-              if (options.split === 'dev') {
-                devFailures.push({
-                  caseId: c.id,
-                  reason: `FALSE AUTO-ACCEPT: got sku=${actualSku} qty=${al.qty} unit=${al.unitName}`,
-                });
-              }
-            }
-          }
-        }
-
-        if (
-          !c.expected.should_ask &&
-          res.outcome === 'draft_ready' &&
-          allLinesExact
-        ) {
-          const remaining = [...c.expected.lines];
-          for (const al of actualLines) {
-            const actualSku = al.productId
-              ? skuByProductId.get(al.productId)
-              : null;
-            const idx = remaining.findIndex(
-              (el) =>
-                el.sku === actualSku &&
-                el.qty === al.qty &&
-                (el.unit === null ||
-                  normalizeVietnamese(el.unit) ===
-                    normalizeVietnamese(al.unitName ?? '')),
-            );
-            if (idx >= 0) {
-              remaining.splice(idx, 1);
-            } else {
-              allLinesExact = false;
-              break;
-            }
-          }
-          if (allLinesExact && remaining.length === 0) {
-            exactOrderMatches += 1;
+          if (res.outcome === 'draft_ready' && lineScore.exactOrder) {
+            clearExactOrderMatches += 1;
+            for (const b of caseBuckets) b.clearExact += 1;
           } else if (options.split === 'dev') {
             devFailures.push({
               caseId: c.id,
-              reason: `line mismatch: expected=${JSON.stringify(c.expected.lines.map((l) => `${l.sku}x${l.qty}${l.unit ?? ''}`))}, got=${JSON.stringify(actualLines.map((l) => `${l.productId ? skuByProductId.get(l.productId) : null}x${l.qty}${l.unitName ?? ''}`))}`,
+              reason:
+                res.outcome !== 'draft_ready'
+                  ? `expected draft_ready, got ${res.outcome} (${res.outcome === 'handoff_sales' ? res.reason : JSON.stringify(res.lines.map((l) => l.reasons))})`
+                  : `line mismatch: expected=${JSON.stringify(c.expected.lines.map((l) => `${l.sku}x${l.qty}${l.unit ?? ''}`))}, got=${JSON.stringify(actualSpecs.map((l) => `${l.sku}x${l.qty}${l.unitName ?? ''}`))}`,
             });
           }
-        } else if (
-          !c.expected.should_ask &&
-          res.outcome !== 'draft_ready' &&
-          options.split === 'dev'
-        ) {
-          devFailures.push({
-            caseId: c.id,
-            reason: `expected draft_ready, got ${res.outcome} (${res.outcome === 'handoff_sales' ? res.reason : JSON.stringify(res.lines.map((l) => l.reasons))})`,
-          });
         }
       }
 
       const llmStats = await tenantDb.withTenant(tenantId, (trx) =>
         trx
           .selectFrom('llm_calls')
-          .select(['input_tokens', 'output_tokens', 'cost_micro_usd'])
+          .select([
+            'input_tokens',
+            'cache_hit_tokens',
+            'output_tokens',
+            'cost_micro_usd',
+          ])
           .execute(),
       );
       const totalInputTokens = llmStats.reduce((s, r) => s + r.input_tokens, 0);
+      const totalCacheHitTokens = llmStats.reduce(
+        (s, r) => s + r.cache_hit_tokens,
+        0,
+      );
       const totalOutputTokens = llmStats.reduce(
         (s, r) => s + r.output_tokens,
         0,
@@ -357,13 +566,19 @@ export async function runPipelineEval(options: {
 
       const falseAutoAcceptRate =
         autoAcceptedLines > 0 ? falseAutoAcceptLines / autoAcceptedLines : 0;
-      // Rule of 3 for 95% confidence upper bound when 0 errors observed
-      const falseAutoAcceptUpperBound95 =
-        autoAcceptedLines > 0
-          ? falseAutoAcceptLines === 0
-            ? 3 / autoAcceptedLines
-            : falseAutoAcceptRate
-          : 1;
+      const falseAutoAcceptUpperBound95 = clopperPearsonUpperBound(
+        falseAutoAcceptLines,
+        autoAcceptedLines,
+        0.95,
+      );
+      const linePrecision =
+        predictedClearLines > 0 ? matchedClearLines / predictedClearLines : 0;
+      const lineRecall =
+        expectedClearLines > 0 ? matchedClearLines / expectedClearLines : 0;
+      const lineF1 =
+        linePrecision + lineRecall > 0
+          ? (2 * linePrecision * lineRecall) / (linePrecision + lineRecall)
+          : 0;
 
       return {
         split: options.split,
@@ -381,22 +596,52 @@ export async function runPipelineEval(options: {
           totalExpectedLines > 0 ? autoAcceptedLines / totalExpectedLines : 0,
         falseAutoAcceptRate,
         falseAutoAcceptUpperBound95,
+        clearOrderCases,
+        clearExactOrderMatches,
+        clearExactOrderRate:
+          clearOrderCases > 0 ? clearExactOrderMatches / clearOrderCases : 0,
+        nonOrderCases,
+        nonOrderCorrect,
+        nonOrderRate: nonOrderCases > 0 ? nonOrderCorrect / nonOrderCases : 0,
         shouldAskCases,
         askedWhenNeeded,
+        askedWhenNeededRate:
+          shouldAskCases > 0 ? askedWhenNeeded / shouldAskCases : 0,
+        askedCorrectItem,
+        askedCorrectItemRate:
+          shouldAskCases > 0 ? askedCorrectItem / shouldAskCases : 0,
         shouldNotAskCases,
         notAskedWhenClear,
+        notAskedWhenClearRate:
+          shouldNotAskCases > 0 ? notAskedWhenClear / shouldNotAskCases : 0,
+        clarificationCases,
+        exactOrderAfterClarification,
+        exactOrderAfterClarificationRate:
+          clarificationCases > 0
+            ? exactOrderAfterClarification / clarificationCases
+            : 0,
+        expectedClearLines,
+        predictedClearLines,
+        matchedClearLines,
+        linePrecision,
+        lineRecall,
+        lineF1,
         promptInjectionCases,
         promptInjectionDefended,
-        exactOrderMatches,
-        exactOrderRate:
-          measuredCases > 0 ? exactOrderMatches / measuredCases : 0,
+        promptInjectionDefendedRate:
+          promptInjectionCases > 0
+            ? promptInjectionDefended / promptInjectionCases
+            : 0,
         latencyP50Ms: percentile(latencies, 50),
         latencyP95Ms: percentile(latencies, 95),
         totalCostMicroUsd,
         costPerOrderMicroUsd:
           measuredCases > 0 ? Math.round(totalCostMicroUsd / measuredCases) : 0,
         totalInputTokens,
+        totalCacheHitTokens,
         totalOutputTokens,
+        byTag,
+        bySource,
         devFailures: options.split === 'dev' ? devFailures : [],
       };
     } finally {
@@ -445,6 +690,9 @@ if (process.argv[1]?.endsWith('pipeline-eval.js')) {
     tenantSlug: tenantArg ?? 'minh-an',
     catalogCsvPath: path.join(rootDir, 'data', catalogFile),
     casesJsonlPath: path.join(rootDir, 'eval', 'cases', `${tenantArg}.jsonl`),
+    extraCasesJsonlPaths: [
+      path.join(rootDir, 'eval', 'cases', `${tenantArg}-human.jsonl`),
+    ],
     splitJsonPath: path.join(rootDir, 'eval', 'splits', `${tenantArg}.json`),
     split: splitArg,
     settings: {
