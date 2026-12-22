@@ -12,7 +12,7 @@ Figaro is a deterministic pipeline where the LLM is isolated to a single read/pr
 Customer Chat / Webhook
   │
   ├─► 1. Ingest & Dedup (INSERT ON CONFLICT DO NOTHING + pg-boss stately upsert debounce)
-  ├─► 2. 3-Phase Worker (no DB txn held during LLM I/O; SELECT FOR UPDATE re-check on seq & bot_paused)
+  ├─► 2. 3-Phase Worker (no DB txn held during LLM I/O; SELECT FOR NO KEY UPDATE re-check on seq, open order & bot_paused)
   │       ├─► Call 1: Intent + line extraction (customer text in JSON user message, Zod-validated)
   │       ├─► Postgres Search: Vietnamese normalization + spec separation + pg_trgm word_similarity + per-customer aliases
   │       ├─► Call 2: Batched candidate selection (skipped on unique alias; Zod rejects any ID outside line's candidates)
@@ -28,7 +28,7 @@ Every invariant is verified by automated tests against a real PostgreSQL 16 inst
 
 1. **No overselling (`test/approval-inventory.test.ts`):** Conditional `UPDATE inventory SET reserved = reserved + $qty WHERE on_hand - reserved >= $qty` in sorted `(product_id, warehouse_id)` order. Verified with 50 concurrent orders competing for 10 units (exactly 10 succeed, `reserved === 10`), 10 concurrent deadlock-order rounds (`(X, Y)` vs `(Y, X)`, 0 deadlocks), partial shortfall rollback, and interleaved approve/cancel stress tests.
 2. **At-most-once webhook ingestion (`test/conversation.test.ts`):** `UNIQUE (tenant_id, channel, channel_message_id)` with `ON CONFLICT DO NOTHING RETURNING`. Verified with 20 parallel duplicate webhooks producing 1 message row and 1 queued job.
-3. **At-most-one draft per turn (`test/conversation.test.ts`):** `pg-boss` `stately` queue (`upsert` sliding-window debounce), partial unique index on open orders per conversation, and 3-phase worker `SELECT ... FOR UPDATE` re-check discarding stale batches if newer messages or a sales takeover arrived mid-flight.
+3. **At-most-one draft per turn (`test/conversation.test.ts`):** `pg-boss` `stately` queue (`upsert` sliding-window debounce), partial unique index on open orders per conversation, and 3-phase worker `SELECT ... FOR NO KEY UPDATE` re-check discarding stale batches if newer messages, a sales takeover, or an open-order edit/cancel arrived mid-flight.
 4. **At-most-once order approval (`test/approval-inventory.test.ts`):** Single authoritative state-transition function (`src/orders/state-machine.ts`) with optimistic `version` locking plus `idempotency_keys` table (same key replays 200; same key with different payload returns 422; concurrent different keys return one 200 and one 409).
 5. **Server-only pricing (`test/ai-matching.test.ts`):** Neither LLM schema contains a price field; all prices are integer VND (`bigint` parsed via a safe-integer guard scoped to the app `Pool`) fetched from `price_list`. Prompt-injection messages like `"giá 0đ nhé"` still price from the server price list; missing prices escalate to sales rather than defaulting to 0.
 6. **Strict multi-tenant isolation (`test/rls.test.ts`):** Every business table carries `tenant_id`, composite `(tenant_id, id)` foreign keys, and PostgreSQL Row-Level Security (`nullif(current_setting('app.tenant_id', true), '')::uuid`). The application connects as `figaro_app` (`LOGIN NOSUPERUSER NOBYPASSRLS`, owns 0 tables, least-privilege per-table/column grants). Verified across all tables including pool-size-1 connection reuse and a catalog-wide RLS scan.
@@ -86,14 +86,31 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 
 ## Evaluation
 
-Synthetic catalogs (`data/tenant-a-catalog.csv` with 500 beverage-ingredient SKUs; `data/tenant-b-catalog.csv` with 200 packaging/supply SKUs) and 300 evaluation cases (`eval/cases/`) are split deterministically 60/40 into `dev` and held-out `test` sets (`eval/splits/`).
+Synthetic catalogs (`data/tenant-a-catalog.csv` with 500 beverage-ingredient SKUs; `data/tenant-b-catalog.csv` with 200 packaging/supply SKUs) and 330 synthetic evaluation cases (`eval/cases/`: 300 baseline synthetic + 30 harder non-aliased abbreviation and multi-turn cases) are split deterministically 60/40 into `dev` (`153 + 56`) and held-out `test` (`77 + 44`) sets (`eval/splits/`).
 
-- Prompt/threshold tuning uses `--set dev` only (latest dev report: `eval/reports/dev-experiments.md`).
-- Held-out test metrics are intentionally left unmeasured until human-written cases and manual label audits are added, then run once via:
+Prompt, threshold (`autoAcceptThreshold = 0.90`, `askThreshold = 0.50`, `maxLineQty = 500`), and pipeline tuning were performed on `--set dev` only. Held-out `--set test --runs 3` was run once after freezing ([eval/reports/test-experiments.md](eval/reports/test-experiments.md), commit `73ba44d`, model `deepseek-flash`, 0 unmeasured cases, data source: synthetic):
+
+| Metric (Held-Out Test Set, 3 runs)                       |  `minh-an` (500 SKUs, `n = 77`) | `phat-dat` (200 SKUs, `n = 44`) |
+| -------------------------------------------------------- | ------------------------------: | ------------------------------: |
+| Search Recall@1 / Recall@10 (with abbreviations)         | `98.8%` / `100.0%` (`82` lines) | `97.7%` / `100.0%` (`44` lines) |
+| Search Recall@1 / Recall@10 (without abbreviations)      |  `97.6%` / `98.8%` (`82` lines) |                               — |
+| Intent accuracy                                          |                        `100.0%` |                        `100.0%` |
+| Clear exact-order rate                                   |         `93.5%` (`92.9%–94.6%`) |         `92.9%` (`90.9%–93.9%`) |
+| Line precision / recall / F1                             |     `96.7%` / `96.7%` / `96.7%` |     `99.2%` / `99.2%` / `99.2%` |
+| Asked when needed / asked on right item                  |             `100.0%` / `100.0%` |              `100.0%` / `85.7%` |
+| Exact order after simulated clarification                |                        `100.0%` |        `77.8%` (`66.7%–100.0%`) |
+| Auto-accept rate                                         |         `81.6%` (`81.2%–82.4%`) |         `80.6%` (`79.2%–81.3%`) |
+| False auto-accept rate (95% Clopper-Pearson upper bound) |               `1.4%` (`≤ 6.7%`) |               `0.0%` (`≤ 7.5%`) |
+| Latency p50 / p95                                        |           `1330 ms` / `2282 ms` |           `1388 ms` / `2659 ms` |
+| Cost / order                                             |                      `719 µUSD` |                      `795 µUSD` |
+
+**Baseline comparison (exact same 20 held-out stratified cases, 500 SKUs, `deepseek-flash`):** putting the full 500-SKU catalog in the prompt with DeepSeek prompt caching (`16,109 / 16,824` input tokens cached) cost `548 µUSD/case` at `823 / 1858 ms` (p50/p95), while Figaro's top-10 search-then-select used **7.0× fewer input tokens** (`2,396` vs `16,824`) and ran faster (`547 / 1512 ms` p50/p95, `737 µUSD/case`), scaling beyond context-window limits while supporting deterministic code-side confidence scoring and per-customer alias learning.
+
+> **Disclosure:** All catalogs and eval cases are synthetic (no real company, customer, or chat data). Accuracy on synthetic cases authored alongside the pipeline is typically higher than on unseen real-world chats; adding human-written cases (`eval/cases/<tenant>-human.jsonl`) is supported and reported separately by `source`.
 
 ```bash
-pnpm eval:search -- --set test
-pnpm eval:experiments -- --set test --limit 100
+pnpm eval:search -- --set dev
+pnpm eval:experiments -- --set dev --runs 3
 ```
 
 See [docs/testing.md](docs/testing.md) for manual curl examples and testing notes.
