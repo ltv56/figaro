@@ -255,4 +255,78 @@ describe('Warehouse read access', () => {
     expect(await queue(token)).toEqual([]);
     expect(await queue(token, '?status=shipping')).toEqual([]);
   });
+
+  interface Product {
+    id: string;
+    units: { pricesByTier?: Record<string, number> }[];
+    stock: {
+      warehouseId: string;
+      warehouseName: string;
+      onHand: number;
+      reserved: number;
+    }[];
+  }
+
+  async function products(token: string) {
+    const res = await api('GET', '/products', token);
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    return {
+      text,
+      products: (JSON.parse(text) as { products: Product[] }).products,
+    };
+  }
+
+  async function stockOfItem(token: string) {
+    const list = (await products(token)).products;
+    return list.find((p) => p.id === item.productId)!.stock;
+  }
+
+  async function inventory() {
+    const res = await ownerPool.query<{ onHand: string; reserved: string }>(
+      `SELECT on_hand AS "onHand", reserved FROM inventory
+       WHERE tenant_id = $1 AND product_id = $2`,
+      [tenantId, item.productId],
+    );
+    return {
+      onHand: Number(res.rows[0]!.onHand),
+      reserved: Number(res.rows[0]!.reserved),
+    };
+  }
+
+  test('the warehouse sees stock that follows approve and ship, without prices', async () => {
+    const before = await inventory();
+    const orderId = await newOrder(1);
+    expect((await step(orderId, 'approve', sales, 1)).status).toBe(200);
+
+    const reserved = await inventory();
+    expect(reserved.reserved).toBeGreaterThan(before.reserved);
+    expect(await stockOfItem(warehouse)).toEqual([
+      expect.objectContaining(reserved),
+    ]);
+    expect((await stockOfItem(warehouse))[0]!.warehouseName).toBeTruthy();
+
+    expect((await step(orderId, 'ship', warehouse, 2)).status).toBe(200);
+    const shipped = await inventory();
+    expect(shipped.onHand).toBeLessThan(reserved.onHand);
+    expect(await stockOfItem(warehouse)).toEqual([
+      expect.objectContaining(shipped),
+    ]);
+
+    expect((await products(warehouse)).text).not.toMatch(MONEY);
+    const forSales = await products(sales);
+    expect(
+      forSales.products.some((p) =>
+        p.units.some((u) => Object.keys(u.pricesByTier ?? {}).length > 0),
+      ),
+    ).toBe(true);
+  });
+
+  test('another tenant warehouse sees none of these products', async () => {
+    const other = await ownerPool.query<{ id: string }>(
+      `INSERT INTO tenants (slug, name) VALUES ('third', 'Third') RETURNING id`,
+    );
+    const token = await staffToken(other.rows[0]!.id, 'third', 'warehouse');
+    expect((await products(token)).products).toEqual([]);
+  });
 });

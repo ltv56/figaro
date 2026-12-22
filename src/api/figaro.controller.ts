@@ -1303,7 +1303,12 @@ export class FigaroController {
 
   @Get('products')
   async listProducts(@Headers('authorization') authHeader: string | undefined) {
-    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
+    const claims = await this.authenticate(authHeader, [
+      'sales',
+      'warehouse',
+      'admin',
+    ]);
+    const showPrices = claims.role !== 'warehouse';
     const products = await this.rt().tenantDb.withTenant(
       claims.tenantId,
       async (trx) => {
@@ -1355,7 +1360,7 @@ export class FigaroController {
             unitName: string;
             baseQty: number;
             isDefault: boolean;
-            pricesByTier: Record<string, number>;
+            pricesByTier?: Record<string, number>;
           }>
         >();
         for (const u of units) {
@@ -1365,9 +1370,35 @@ export class FigaroController {
             unitName: u.unit_name,
             baseQty: u.base_qty,
             isDefault: u.is_default,
-            pricesByTier: pricesByUnit.get(u.id) ?? {},
+            ...(showPrices && {
+              pricesByTier: pricesByUnit.get(u.id) ?? {},
+            }),
           });
           unitsByProduct.set(u.product_id, list);
+        }
+
+        const stockRows = await trx
+          .selectFrom('inventory')
+          .innerJoin('warehouses', 'warehouses.id', 'inventory.warehouse_id')
+          .select([
+            'inventory.product_id',
+            'inventory.warehouse_id as warehouseId',
+            'warehouses.name as warehouseName',
+            'inventory.on_hand as onHand',
+            'inventory.reserved',
+          ])
+          .where('inventory.product_id', 'in', productIds)
+          .orderBy('warehouses.name')
+          .orderBy('warehouses.id')
+          .execute();
+        const stockByProduct = new Map<
+          string,
+          Omit<(typeof stockRows)[number], 'product_id'>[]
+        >();
+        for (const { product_id, ...stock } of stockRows) {
+          const list = stockByProduct.get(product_id) ?? [];
+          list.push(stock);
+          stockByProduct.set(product_id, list);
         }
 
         return rows.map((p) => ({
@@ -1376,6 +1407,7 @@ export class FigaroController {
           name: p.name,
           category: p.category,
           units: unitsByProduct.get(p.id) ?? [],
+          stock: stockByProduct.get(p.id) ?? [],
         }));
       },
     );
