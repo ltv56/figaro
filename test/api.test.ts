@@ -511,4 +511,50 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
       else process.env['APP_DATABASE_URL'] = prevDb;
     }
   });
+
+  test('PUT /admin/settings rejects ask_threshold >= auto_accept_threshold and preserves concurrent updates', async () => {
+    const badRes = await fetch(`${baseUrl}/admin/settings`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        ask_threshold: 0.92,
+        auto_accept_threshold: 0.9,
+      }),
+    });
+    expect(badRes.status).toBe(400);
+
+    const [r1, r2] = await Promise.all([
+      fetch(`${baseUrl}/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ debounce_seconds: 9 }),
+      }),
+      fetch(`${baseUrl}/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ max_line_qty: 777 }),
+      }),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+
+    const stored = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('tenants')
+        .select(['settings'])
+        .where('id', '=', tenantId)
+        .executeTakeFirstOrThrow(),
+    );
+    expect(stored.settings['debounce_seconds']).toBe(9);
+    expect(stored.settings['max_line_qty']).toBe(777);
+  });
 });

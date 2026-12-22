@@ -754,9 +754,24 @@ export class FigaroController {
         .selectFrom('tenants')
         .select(['settings'])
         .where('id', '=', claims.tenantId)
+        .forNoKeyUpdate()
         .executeTakeFirstOrThrow();
 
       const merged = { ...current.settings, ...parsed };
+      const askThreshold =
+        typeof merged['ask_threshold'] === 'number'
+          ? merged['ask_threshold']
+          : 0.5;
+      const autoAcceptThreshold =
+        typeof merged['auto_accept_threshold'] === 'number'
+          ? merged['auto_accept_threshold']
+          : 0.9;
+      if (askThreshold >= autoAcceptThreshold) {
+        throw new BadRequestException(
+          `ask_threshold (${askThreshold}) must be strictly less than auto_accept_threshold (${autoAcceptThreshold})`,
+        );
+      }
+
       await trx
         .updateTable('tenants')
         .set({ settings: merged })

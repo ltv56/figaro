@@ -201,7 +201,36 @@ export async function importCatalogCsv(
     return { ok: false, errors };
   }
 
-  const validFrom = input.validFrom ?? new Date('2026-01-01T00:00:00Z');
+  // Validate on_hand >= existing reserved BEFORE mutating anything (returns 400 row errors instead of 500 CHECK error)
+  const skusInCsv = [...new Set(parsed.map((p) => p.data.sku))];
+  const existingInvRows =
+    skusInCsv.length > 0
+      ? await trx
+          .selectFrom('products')
+          .innerJoin('inventory', 'inventory.product_id', 'products.id')
+          .select(['products.sku', 'inventory.reserved'])
+          .where('products.sku', 'in', skusInCsv)
+          .where('inventory.warehouse_id', '=', input.warehouseId)
+          .execute()
+      : [];
+  const reservedBySku = new Map(
+    existingInvRows.map((r) => [r.sku, r.reserved]),
+  );
+  for (const { rowNum, data } of parsed) {
+    const reserved = reservedBySku.get(data.sku) ?? 0;
+    if (data.on_hand < reserved) {
+      errors.push({
+        row: rowNum,
+        field: 'on_hand',
+        message: `on_hand (${data.on_hand}) cannot be lower than currently reserved stock (${reserved}) for ${data.sku}`,
+      });
+    }
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const baseValidFrom = input.validFrom ?? new Date();
   const productIdBySku = new Map<string, string>();
   const unitIdByKey = new Map<string, string>();
   const aliasSeen = new Set<string>();
@@ -304,6 +333,28 @@ export async function importCatalogCsv(
       unitIdByKey.set(unitKey, unitId);
     }
 
+    // Append new price_list entry only when price actually changes, preserving history and ensuring latest effective date wins
+    const latestPrice = await trx
+      .selectFrom('price_list')
+      .select(['price_vnd', 'valid_from'])
+      .where('product_unit_id', '=', unitId)
+      .where('tier', '=', data.tier)
+      .orderBy('valid_from', 'desc')
+      .limit(1)
+      .executeTakeFirst();
+
+    if (latestPrice && latestPrice.price_vnd === data.price_vnd) {
+      pricesUpserted += 1;
+      continue;
+    }
+
+    const effectiveValidFrom =
+      !input.validFrom &&
+      latestPrice &&
+      latestPrice.valid_from.getTime() >= baseValidFrom.getTime()
+        ? new Date(latestPrice.valid_from.getTime() + 1)
+        : baseValidFrom;
+
     await trx
       .insertInto('price_list')
       .values({
@@ -311,7 +362,7 @@ export async function importCatalogCsv(
         product_unit_id: unitId,
         tier: data.tier,
         price_vnd: data.price_vnd,
-        valid_from: validFrom,
+        valid_from: effectiveValidFrom,
       })
       .onConflict((oc) =>
         oc

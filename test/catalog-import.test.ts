@@ -172,4 +172,67 @@ describe('Transactional CSV catalog import', () => {
     expect(found[0]?.sku).toBe('OH-ONG-HUT-NHUA-DEN-PHI12');
     expect(found[0]?.aliasMatchType).toBe('shared_unique');
   });
+
+  test('re-import preserves price history on price change and rejects on_hand below reserved as structured row error', async () => {
+    const csvV1 = [
+      'sku,name,category,unit_name,base_qty,is_default,tier,price_vnd,on_hand,aliases',
+      'HIST-SKU-1,Ly giấy 360ml,ly,cây,1,true,wholesale,30000,100,',
+    ].join('\n');
+    const first = await tenantDb.withTenant(tenantId, (trx) =>
+      importCatalogCsv(trx, { tenantId, warehouseId, csvText: csvV1 }),
+    );
+    expect(first.ok).toBe(true);
+
+    // Price change appends new price_list history row instead of overwriting
+    const csvV2 = [
+      'sku,name,category,unit_name,base_qty,is_default,tier,price_vnd,on_hand,aliases',
+      'HIST-SKU-1,Ly giấy 360ml,ly,cây,1,true,wholesale,35000,100,',
+    ].join('\n');
+    const second = await tenantDb.withTenant(tenantId, (trx) =>
+      importCatalogCsv(trx, { tenantId, warehouseId, csvText: csvV2 }),
+    );
+    expect(second.ok).toBe(true);
+
+    const priceHistory = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('price_list')
+        .innerJoin(
+          'product_units',
+          'product_units.id',
+          'price_list.product_unit_id',
+        )
+        .innerJoin('products', 'products.id', 'product_units.product_id')
+        .select(['price_list.price_vnd', 'price_list.valid_from'])
+        .where('products.sku', '=', 'HIST-SKU-1')
+        .orderBy('price_list.valid_from', 'asc')
+        .execute(),
+    );
+    expect(priceHistory.map((p) => p.price_vnd)).toEqual([30_000, 35_000]);
+
+    // Reserve 25 units -> attempting to import on_hand = 10 returns structured row error instead of DB CHECK 500
+    await tenantDb.withTenant(tenantId, async (trx) => {
+      const prod = await trx
+        .selectFrom('products')
+        .select(['id'])
+        .where('sku', '=', 'HIST-SKU-1')
+        .executeTakeFirstOrThrow();
+      await trx
+        .updateTable('inventory')
+        .set({ reserved: 25 })
+        .where('product_id', '=', prod.id)
+        .where('warehouse_id', '=', warehouseId)
+        .execute();
+    });
+
+    const csvTooLow = [
+      'sku,name,category,unit_name,base_qty,is_default,tier,price_vnd,on_hand,aliases',
+      'HIST-SKU-1,Ly giấy 360ml,ly,cây,1,true,wholesale,35000,10,',
+    ].join('\n');
+    const rejected = await tenantDb.withTenant(tenantId, (trx) =>
+      importCatalogCsv(trx, { tenantId, warehouseId, csvText: csvTooLow }),
+    );
+    expect(rejected.ok).toBe(false);
+    const errs = rejected.ok ? [] : rejected.errors;
+    expect(errs[0]).toMatchObject({ row: 2, field: 'on_hand' });
+  });
 });
