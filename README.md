@@ -89,6 +89,10 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | `POST`         | `/orders/:id/ship` / `deliver` / `return` | Warehouse, Admin         | Warehouse fulfillment transitions (`Idempotency-Key` + `If-Match`, stock & ledger postings)        |
 | `POST`         | `/orders/:id/reject` / `cancel`           | Sales / Customer         | Reject or cancel (releases reservations in sorted order; disallowed once `shipping`)               |
 | `POST`         | `/stock/receipts` / `adjustments`         | Warehouse, Admin         | Record stock receipts or reasoned adjustments in `inventory` and append-only `stock_movements`     |
+| `GET` / `POST` | `/admin/users`                            | Admin                    | List and create staff accounts (first admin: `pnpm staff:create`)                                  |
+| `PATCH`        | `/admin/users/:id`                        | Admin                    | Lock, unlock or change role; one active admin always remains                                       |
+| `PUT`          | `/admin/customers/:id/credit-limit`       | Admin                    | Set or clear (`null`) a customer credit limit                                                      |
+| `GET`          | `/customers`                              | Accountant, Admin        | Page through customers with their credit limits                                                    |
 | `GET`          | `/customers/:id/ledger`                   | Accountant, Sales, Admin | View customer balance (`SUM(amount_vnd)`) and append-only ledger history                           |
 | `POST`         | `/customers/:id/payments`                 | Accountant, Admin        | Record idempotent customer payment in `customer_ledger` (`Idempotency-Key`)                        |
 | `GET`          | `/orders/:id/audit`                       | Sales                    | Append-only audit trail for an order                                                               |
