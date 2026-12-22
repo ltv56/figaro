@@ -106,6 +106,30 @@ describe('Staff administration', () => {
       STAFF_PASSWORD: password,
     });
 
+  async function tokenOf(email: string, password: string, slug = 'minh-an') {
+    const res = await login(email, password, slug);
+    return ((await res.json()) as { token: string }).token;
+  }
+
+  const api = (
+    method: string,
+    path: string,
+    token: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) =>
+    fetch(`${baseUrl}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+
+  const adminToken = () => tokenOf('boss@minhan.local', 'AdminPassword#1');
+
   test('the command line creates the first admin, who can log in', async () => {
     const args = [
       '--tenant',
@@ -159,5 +183,46 @@ describe('Staff administration', () => {
     ).rejects.toThrow('email');
     await expect(cli(ok, 'short')).rejects.toThrow('STAFF_PASSWORD');
     await expect(cli(ok)).rejects.toThrow('STAFF_PASSWORD');
+  });
+
+  test('an admin creates and lists staff accounts', async () => {
+    const admin = await adminToken();
+    const input = {
+      email: 'Sale@minhan.local',
+      password: 'SalePassword#1',
+      role: 'sales',
+    };
+
+    const created = await api('POST', '/admin/users', admin, input);
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({
+      email: 'sale@minhan.local',
+      role: 'sales',
+      active: true,
+    });
+    expect((await api('POST', '/admin/users', admin, input)).status).toBe(409);
+    expect(
+      (
+        await api('POST', '/admin/users', admin, {
+          ...input,
+          role: 'customer',
+        })
+      ).status,
+    ).toBe(400);
+
+    const listed = await api('GET', '/admin/users', admin);
+    expect(listed.status).toBe(200);
+    const text = await listed.text();
+    expect(text).not.toContain('password');
+    expect(text).not.toContain('scrypt$');
+    const { users } = JSON.parse(text) as { users: { email: string }[] };
+    expect(users.map((u) => u.email)).toEqual([
+      'boss@minhan.local',
+      'sale@minhan.local',
+    ]);
+
+    const sales = await tokenOf('sale@minhan.local', 'SalePassword#1');
+    expect((await api('GET', '/admin/users', sales)).status).toBe(403);
+    expect((await api('POST', '/admin/users', sales, input)).status).toBe(403);
   });
 });

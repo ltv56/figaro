@@ -6,6 +6,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { ZodError } from 'zod';
+import { StaffEmailTakenError } from '../auth/users.js';
 import { ConversationNotFoundError } from '../conversation/worker.js';
 import {
   CreditLimitExceededError,
@@ -63,6 +64,10 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     } else if (exception instanceof AuthError) {
       status = exception.statusCode;
       title = status === 401 ? 'Unauthorized' : 'Forbidden';
+      detail = exception.message;
+    } else if (exception instanceof StaffEmailTakenError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Email Already Used';
       detail = exception.message;
     } else if (exception instanceof IdempotencyKeyMismatchError) {
       status = HttpStatus.UNPROCESSABLE_ENTITY;

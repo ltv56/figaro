@@ -18,7 +18,12 @@ import {
 } from '@nestjs/common';
 import { sql } from 'kysely';
 import { z } from 'zod';
-import { assertActiveStaffUser, authenticateUser } from '../auth/users.js';
+import {
+  assertActiveStaffUser,
+  authenticateUser,
+  createUser,
+  listStaffUsers,
+} from '../auth/users.js';
 import { ingestInboundMessage } from '../conversation/ingest.js';
 import {
   customerConfirmOrder,
@@ -64,6 +69,14 @@ const LoginSchema = z.object({
   tenantSlug: z.string().trim().min(1).max(100),
   email: z.string().trim().email().max(254),
   password: z.string().min(1).max(256),
+});
+
+const StaffRoleSchema = z.enum(['sales', 'warehouse', 'accountant', 'admin']);
+
+const CreateStaffSchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(8).max(256),
+  role: StaffRoleSchema,
 });
 
 const WebhookChatSchema = z.object({
@@ -1112,6 +1125,39 @@ export class FigaroController {
       }
       return res;
     });
+  }
+
+  @Post('admin/users')
+  @HttpCode(201)
+  async adminCreateUser(
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    const parsed = CreateStaffSchema.parse(body);
+    const user = await createUser(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      email: parsed.email,
+      password: parsed.password,
+      role: parsed.role,
+      actor: claims.sub,
+    });
+    return {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      active: user.active,
+    };
+  }
+
+  @Get('admin/users')
+  async adminListUsers(
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    return {
+      users: await listStaffUsers(this.rt().tenantDb, claims.tenantId),
+    };
   }
 
   @Put('admin/settings')

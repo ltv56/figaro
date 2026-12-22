@@ -115,6 +115,20 @@ export async function createUser(
   };
 }
 
+export async function listStaffUsers(
+  tenantDb: TenantDb,
+  tenantId: string,
+): Promise<Omit<StaffUserSummary, 'tenantId'>[]> {
+  const rows = await tenantDb.withTenant(tenantId, (trx) =>
+    trx
+      .selectFrom('users')
+      .select(['id', 'email', 'role', 'active'])
+      .orderBy('email', 'asc')
+      .execute(),
+  );
+  return rows.map((row) => ({ ...row, role: row.role as StaffRole }));
+}
+
 export async function authenticateUser(
   tenantDb: TenantDb,
   input: {
