@@ -390,3 +390,73 @@ export async function returnOrder(
     return { ...responsePayload, replayed: false };
   });
 }
+
+// Columns are named one by one: the warehouse must not see money
+export async function listFulfillmentOrders(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    status: 'confirmed' | 'shipping';
+    limit: number;
+    offset: number;
+  },
+) {
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    const orders = await trx
+      .selectFrom('orders')
+      .innerJoin('customers', 'customers.id', 'orders.customer_id')
+      .select([
+        'orders.id',
+        'orders.status',
+        'orders.version',
+        'orders.created_at as createdAt',
+        'orders.updated_at as updatedAt',
+        'customers.name as customerName',
+        'customers.phone as customerPhone',
+      ])
+      .where('orders.status', '=', input.status)
+      .orderBy('orders.updated_at')
+      .orderBy('orders.id')
+      .limit(input.limit)
+      .offset(input.offset)
+      .execute();
+    if (orders.length === 0) return [];
+
+    const lines = await trx
+      .selectFrom('order_lines')
+      .innerJoin(
+        'product_units',
+        'product_units.id',
+        'order_lines.product_unit_id',
+      )
+      .innerJoin('products', 'products.id', 'product_units.product_id')
+      .select([
+        'order_lines.order_id as orderId',
+        'order_lines.line_no as lineNo',
+        'order_lines.qty',
+        'product_units.unit_name as unitName',
+        'product_units.base_qty as baseQty',
+        'products.id as productId',
+        'products.sku',
+        'products.name as productName',
+      ])
+      .where(
+        'order_lines.order_id',
+        'in',
+        orders.map((o) => o.id),
+      )
+      .orderBy('order_lines.line_no')
+      .execute();
+
+    const linesByOrder = new Map<
+      string,
+      Omit<(typeof lines)[number], 'orderId'>[]
+    >();
+    for (const { orderId, ...line } of lines) {
+      const list = linesByOrder.get(orderId) ?? [];
+      list.push(line);
+      linesByOrder.set(orderId, list);
+    }
+    return orders.map((o) => ({ ...o, lines: linesByOrder.get(o.id) ?? [] }));
+  });
+}
