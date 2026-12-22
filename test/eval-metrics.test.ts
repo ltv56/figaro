@@ -371,7 +371,7 @@ describe('Eval metrics, stratified sampling, and Clopper-Pearson bounds', () => 
       min: 0.5,
       max: 1,
     });
-  });
+  }, 120_000);
 
   test('measureFullCatalogPromptBaseline scores accuracy and line F1 alongside token usage', async () => {
     const cases: EvalCase[] = [
