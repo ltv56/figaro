@@ -24,6 +24,7 @@ import {
   customerConfirmOrder,
   processConversationTurn,
   setConversationBotPaused,
+  skipMessagesFromAiOffPeriod,
 } from '../conversation/worker.js';
 import {
   recordStockAdjustment,
@@ -135,8 +136,11 @@ const StockAdjustmentSchema = z.object({
   reason: z.string().trim().min(1).max(500),
 });
 
+// Ledger rows cannot be removed, so one absurd amount would break the balance for good
+const MAX_PAYMENT_VND = 1_000_000_000_000;
+
 const CustomerPaymentSchema = z.object({
-  amountVnd: z.number().int().positive(),
+  amountVnd: z.number().int().positive().max(MAX_PAYMENT_VND),
   note: z.string().trim().max(500).optional(),
 });
 
@@ -195,11 +199,13 @@ export class FigaroController {
   ): Promise<AuthClaims> {
     const claims = extractAuthClaims(authHeader, allowedRoles, this.secret());
     if (claims.userId) {
-      await assertActiveStaffUser(this.rt().tenantDb, {
+      // The role may have changed since login, so the one in the token is not trusted
+      const role = await assertActiveStaffUser(this.rt().tenantDb, {
         tenantId: claims.tenantId,
         userId: claims.userId,
         allowedRoles,
       });
+      return { ...claims, role };
     }
     return claims;
   }
@@ -1144,6 +1150,13 @@ export class FigaroController {
         .set({ settings: merged })
         .where('id', '=', claims.tenantId)
         .execute();
+
+      if (
+        current.settings['ai_enabled'] === false &&
+        merged['ai_enabled'] !== false
+      ) {
+        await skipMessagesFromAiOffPeriod(trx);
+      }
 
       return { settings: merged };
     });

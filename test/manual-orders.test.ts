@@ -15,6 +15,7 @@ import {
   FIGARO_RUNTIME,
   ManagedFigaroRuntime,
 } from '../src/api/runtime.service.js';
+import { signToken } from '../src/api/auth.js';
 import { AppModule } from '../src/app.module.js';
 import { createUser } from '../src/auth/users.js';
 import {
@@ -22,6 +23,7 @@ import {
   createAppBoss,
 } from '../src/conversation/queue.js';
 import { processConversationTurn } from '../src/conversation/worker.js';
+import { ingestInboundMessage } from '../src/conversation/ingest.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
@@ -403,5 +405,100 @@ describe('Manual Orders: POST /orders without chat conversation', () => {
     expect(turn.status).toBe('skipped');
     expect(turn.reason).toBe('ai_disabled');
     expect(llmCalls).toBe(0);
+  });
+
+  test('4. Messages handled by staff while AI was off are not ordered again when it is back on', async () => {
+    const admin = await createUser(tenantDb, {
+      tenantId,
+      email: 'toggle@minhan.local',
+      password: 'AdminPassword#123',
+      role: 'admin',
+    });
+    const token = signToken(
+      {
+        sub: `user:${admin.id}`,
+        userId: admin.id,
+        tenantId,
+        role: 'admin',
+      },
+      { secret: jwtSecret },
+    );
+    const setAi = async (enabled: boolean) => {
+      const res = await fetch(`${baseUrl}/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ ai_enabled: enabled }),
+      });
+      expect(res.status).toBe(200);
+    };
+    const customer = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .insertInto('customers')
+        .values({
+          tenant_id: tenantId,
+          name: 'Quán Bật Tắt AI',
+          phone: `097${randomUUID().slice(0, 7)}`,
+          tier: 'wholesale',
+        })
+        .returning(['id'])
+        .executeTakeFirstOrThrow(),
+    );
+    const say = (text: string) =>
+      ingestInboundMessage(tenantDb, appBoss, {
+        tenantId,
+        customerId: customer.id,
+        channel: 'web',
+        channelMessageId: `toggle-${randomUUID()}`,
+        text,
+        debounceSeconds: 60,
+      });
+    const prompts: string[] = [];
+    const provider: LlmProvider = {
+      model: 'fake',
+      async callStructured(req) {
+        prompts.push(req.messages.map((m) => m.content).join('\n'));
+        return {
+          model: 'fake',
+          rawArguments: { intent: 'non_order', lines: [] },
+          inputTokens: 1,
+          cacheHitTokens: 0,
+          outputTokens: 1,
+          latencyMs: 1,
+          costMicroUsd: 0,
+        };
+      },
+    };
+
+    await setAi(false);
+    const { conversationId } = await say('cho 5 bich tc den');
+    const whileOff = await processConversationTurn(tenantDb, provider, {
+      tenantId,
+      conversationId,
+    });
+    expect(whileOff.reason).toBe('ai_disabled');
+
+    // Changing another setting while AI stays off must not skip anything
+    await setAi(false);
+    const waiting = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('conversations')
+        .select(['last_processed_seq'])
+        .where('id', '=', conversationId)
+        .executeTakeFirstOrThrow(),
+    );
+    expect(waiting.last_processed_seq).toBe(0);
+
+    await setAi(true);
+    await say('cam on em nhe');
+    await processConversationTurn(tenantDb, provider, {
+      tenantId,
+      conversationId,
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('cam on em nhe');
+    expect(prompts[0]).not.toContain('cho 5 bich tc den');
   });
 });

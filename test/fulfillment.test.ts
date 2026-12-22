@@ -38,6 +38,18 @@ import {
   shipOrder,
 } from '../src/orders/fulfillment.js';
 import { createManualOrder } from '../src/orders/manual-order.js';
+import { getLastOrderProductIds } from '../src/orders/pricing.js';
+
+// Fixed seed (mulberry32), so a failing run can be repeated
+function seededRandom(seed: number): () => number {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 describe('Fulfillment & Invariants 7-8: ship, deliver, return, and stock ledger consistency', () => {
   let container: StartedPostgreSqlContainer;
@@ -305,7 +317,7 @@ describe('Fulfillment & Invariants 7-8: ship, deliver, return, and stock ledger 
     }
   });
 
-  test('3. Invariant 8: randomized receipts, ships, returns, and adjustments keep SUM(stock_movements.qty) === inventory.on_hand', async () => {
+  test('3. Invariant 8: concurrent randomized receipts, ships, returns, and adjustments keep SUM(stock_movements.qty) === inventory.on_hand', async () => {
     // Ship and return one order via HTTP
     const { orderId, version } = await createAndApproveOrder(2, 4);
     const shipHttp = await fetch(`${baseUrl}/orders/${orderId}/ship`, {
@@ -332,53 +344,60 @@ describe('Fulfillment & Invariants 7-8: ship, deliver, return, and stock ledger 
     const retBody = (await returnHttp.json()) as { status: string };
     expect(retBody.status).toBe('returned');
 
-    // Mix receipts, adjustments, ships, delivers, returns across all 3 products
-    for (let i = 0; i < 6; i += 1) {
-      const idx = i % 3;
-      const p = products[idx]!;
-      await recordStockReceipt(tenantDb, {
-        tenantId,
-        productId: p.productId,
-        qty: 10 + i,
-        reason: `batch ${i}`,
-        idempotencyKey: `rnd-rec-${i}-${randomUUID()}`,
-        actor: 'wh:rnd',
-      });
-      await recordStockAdjustment(tenantDb, {
-        tenantId,
-        productId: p.productId,
-        qtyDelta: i % 2 === 0 ? -3 : 2,
-        reason: `audit ${i}`,
-        idempotencyKey: `rnd-adj-${i}-${randomUUID()}`,
-        actor: 'wh:rnd',
-      });
-      const ord = await createAndApproveOrder(idx, 2);
-      const shipped = await shipOrder(tenantDb, {
-        tenantId,
-        orderId: ord.orderId,
-        expectedVersion: ord.version,
-        idempotencyKey: `rnd-ship-${i}-${randomUUID()}`,
-        actor: 'wh:rnd',
-      });
-      if (i % 2 === 0) {
-        await deliverOrder(tenantDb, {
+    // Approve first, then run everything that moves stock at once in a shuffled order
+    const random = seededRandom(8);
+    const int = (min: number, max: number) =>
+      min + Math.floor(random() * (max - min + 1));
+    const ops: Array<() => Promise<unknown>> = [];
+    for (let i = 0; i < 12; i += 1) {
+      const order = await createAndApproveOrder(i % 3, int(1, 3));
+      const finish = i % 2 === 0 ? deliverOrder : returnOrder;
+      ops.push(async () => {
+        const shipped = await shipOrder(tenantDb, {
           tenantId,
-          orderId: ord.orderId,
-          expectedVersion: shipped.version,
-          idempotencyKey: `rnd-del-${i}-${randomUUID()}`,
+          orderId: order.orderId,
+          expectedVersion: order.version,
+          idempotencyKey: `rnd-ship-${i}-${randomUUID()}`,
           actor: 'wh:rnd',
         });
-      } else {
-        await returnOrder(tenantDb, {
+        await finish(tenantDb, {
           tenantId,
-          orderId: ord.orderId,
+          orderId: order.orderId,
           expectedVersion: shipped.version,
-          idempotencyKey: `rnd-ret-${i}-${randomUUID()}`,
+          idempotencyKey: `rnd-end-${i}-${randomUUID()}`,
           actor: 'wh:rnd',
-          reason: 'giao hỏng',
         });
-      }
+      });
     }
+    for (let i = 0; i < 18; i += 1) {
+      const productId = products[i % 3]!.productId;
+      const received = int(1, 20);
+      const adjusted = random() < 0.5 ? -int(1, 3) : int(1, 3);
+      ops.push(
+        () =>
+          recordStockReceipt(tenantDb, {
+            tenantId,
+            productId,
+            qty: received,
+            idempotencyKey: `rnd-rec-${i}-${randomUUID()}`,
+            actor: 'wh:rnd',
+          }),
+        () =>
+          recordStockAdjustment(tenantDb, {
+            tenantId,
+            productId,
+            qtyDelta: adjusted,
+            reason: `audit ${i}`,
+            idempotencyKey: `rnd-adj-${i}-${randomUUID()}`,
+            actor: 'wh:rnd',
+          }),
+      );
+    }
+    for (let i = ops.length - 1; i > 0; i -= 1) {
+      const k = int(0, i);
+      [ops[i], ops[k]] = [ops[k]!, ops[i]!];
+    }
+    await Promise.all(ops.map((op) => op()));
 
     // Verify Invariant 8 across EVERY product in the warehouse
     const check = await tenantDb.withTenant(tenantId, (trx) =>
@@ -400,5 +419,33 @@ describe('Fulfillment & Invariants 7-8: ship, deliver, return, and stock ledger 
     for (const row of check.rows) {
       expect(row.ledger_sum).toBe(row.on_hand);
     }
+  });
+
+  test('4. An order still counts as the last order after it ships', async () => {
+    const lastOrder = () =>
+      tenantDb.withTenant(tenantId, (trx) =>
+        getLastOrderProductIds(trx, { customerId }),
+      );
+    const { orderId, version } = await createAndApproveOrder(1, 1);
+    const expected = new Set([products[1]!.productId]);
+    expect(await lastOrder()).toEqual(expected);
+
+    await shipOrder(tenantDb, {
+      tenantId,
+      orderId,
+      expectedVersion: version,
+      idempotencyKey: `hist-ship-${randomUUID()}`,
+      actor: 'wh:1',
+    });
+    expect(await lastOrder()).toEqual(expected);
+
+    await deliverOrder(tenantDb, {
+      tenantId,
+      orderId,
+      expectedVersion: version + 1,
+      idempotencyKey: `hist-del-${randomUUID()}`,
+      actor: 'wh:1',
+    });
+    expect(await lastOrder()).toEqual(expected);
   });
 });

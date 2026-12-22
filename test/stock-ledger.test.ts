@@ -30,6 +30,7 @@ import {
   recordStockAdjustment,
   recordStockReceipt,
 } from '../src/inventory/stock-ledger.js';
+import { importCatalogCsv } from '../src/tenants/catalog-import.js';
 
 describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
   let container: StartedPostgreSqlContainer;
@@ -267,5 +268,84 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
       }),
     });
     expect(hugeNeg.status).toBe(409);
+  });
+
+  test('2. A CSV import racing a receipt keeps the ledger equal to on_hand', async () => {
+    const product = await ownerDb
+      .selectFrom('products')
+      .select(['sku', 'name'])
+      .where('id', '=', productId)
+      .executeTakeFirstOrThrow();
+    const unit = await ownerDb
+      .selectFrom('product_units')
+      .select(['unit_name', 'base_qty'])
+      .where('product_id', '=', productId)
+      .where('is_default', '=', true)
+      .executeTakeFirstOrThrow();
+    const csvText = [
+      'sku,name,category,unit_name,base_qty,is_default,tier,price_vnd,on_hand,aliases',
+      `${product.sku},${product.name},topping,${unit.unit_name},${unit.base_qty},true,wholesale,42000,500,`,
+    ].join('\n');
+
+    // Hold the product row so the import stops after it has read on_hand
+    const holder = await ownerPool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('UPDATE products SET name = name WHERE id = $1', [
+        productId,
+      ]);
+      const importing = tenantDb.withTenant(tenantId, (trx) =>
+        importCatalogCsv(trx, { tenantId, warehouseId, csvText }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const receiving = recordStockReceipt(tenantDb, {
+        tenantId,
+        productId,
+        qty: 7,
+        idempotencyKey: `race-${randomUUID()}`,
+        actor: 'wh:race',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await holder.query('COMMIT');
+      expect((await importing).ok).toBe(true);
+      await receiving;
+    } finally {
+      holder.release();
+    }
+
+    const res = await ownerPool.query<{ on_hand: number; ledger: number }>(
+      `SELECT i.on_hand, SUM(m.qty)::int AS ledger
+       FROM inventory i
+       JOIN stock_movements m USING (tenant_id, product_id, warehouse_id)
+       WHERE i.product_id = $1
+       GROUP BY i.on_hand`,
+      [productId],
+    );
+    expect(res.rows).toEqual([{ on_hand: 507, ledger: 507 }]);
+  });
+
+  test('3. A quantity outside the integer range returns 400', async () => {
+    const res = await fetch(`${baseUrl}/stock/receipts`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `huge-${randomUUID()}`,
+      },
+      body: JSON.stringify({ productId, qty: 3_000_000_000 }),
+    });
+    expect(res.status).toBe(400);
+
+    // In range alone, but on_hand would overflow
+    const overflow = await fetch(`${baseUrl}/stock/receipts`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `overflow-${randomUUID()}`,
+      },
+      body: JSON.stringify({ productId, qty: 2_147_483_647 }),
+    });
+    expect(overflow.status).toBe(400);
   });
 });

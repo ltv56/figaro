@@ -168,7 +168,7 @@ export async function assertActiveStaffUser(
     userId: string;
     allowedRoles: readonly AuthRole[];
   },
-): Promise<void> {
+): Promise<StaffRole> {
   const user = await tenantDb.withTenant(input.tenantId, (trx) =>
     trx
       .selectFrom('users')
@@ -186,4 +186,5 @@ export async function assertActiveStaffUser(
       `Role ${user.role} is not permitted for this endpoint`,
     );
   }
+  return user.role as StaffRole;
 }

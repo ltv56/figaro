@@ -33,6 +33,14 @@ interface HttpResponseLike {
 }
 
 // RFC 9457 application/problem+json error formatting
+// Postgres 22003: a value, or a sum with stored data, does not fit its column
+function isNumericOutOfRange(exception: unknown): boolean {
+  return (
+    exception instanceof Error &&
+    (exception as Error & { code?: unknown }).code === '22003'
+  );
+}
+
 @Catch()
 export class ProblemDetailsFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
@@ -94,6 +102,10 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       title = 'Too Many Requests';
       detail = exception.message;
       extra['retryAfterSeconds'] = exception.retryAfterSeconds;
+    } else if (isNumericOutOfRange(exception)) {
+      status = HttpStatus.BAD_REQUEST;
+      title = 'Number Out Of Range';
+      detail = 'A number in the request is too large';
     } else if (exception instanceof HttpException) {
       status = exception.getStatus();
       const body = exception.getResponse();
