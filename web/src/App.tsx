@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   apiRequest,
+  type AuditEventView,
   type CatalogProductView,
   type ChatMessage,
   type ConversationStateResponse,
@@ -10,6 +11,11 @@ import {
 } from './api';
 import { BackIcon, BrandLogo, SendIcon } from './components/Icons';
 import { OrderSlip, type SlipErrorState } from './components/OrderSlip';
+import {
+  AuditView,
+  OrdersView,
+  ProductsView,
+} from './components/SecondaryViews';
 import {
   customerInitials,
   findSourceMessageId,
@@ -26,6 +32,7 @@ const QUICK_PROMPTS = [
   'cho chị 2 hũ mứt dâu 2,5kg',
 ];
 
+type NavTab = 'inbox' | 'orders' | 'search' | 'audit';
 type MobileView = '' | 'browse' | 'inspect';
 
 export function App() {
@@ -41,6 +48,7 @@ export function App() {
   const [convState, setConvState] = useState<ConversationStateResponse | null>(
     null,
   );
+  const [tab, setTab] = useState<NavTab>('inbox');
   const [view, setView] = useState<MobileView>('');
 
   const [simulatorOpen, setSimulatorOpen] = useState(true);
@@ -65,6 +73,9 @@ export function App() {
 
   const [flashedMsgId, setFlashedMsgId] = useState<string | null>(null);
   const [flashedLineNos, setFlashedLineNos] = useState<number[]>([]);
+
+  const [auditOrderId, setAuditOrderId] = useState<string | null>(null);
+  const [auditEvents, setAuditEvents] = useState<AuditEventView[]>([]);
 
   const [toast, setToast] = useState<{
     text: string;
@@ -144,6 +155,17 @@ export function App() {
     [],
   );
 
+  const loadAudit = useCallback(
+    async (salesToken: string, orderId: string | null) => {
+      const path = orderId ? `/orders/${orderId}/audit` : '/audit';
+      const data = await apiRequest<{ events: AuditEventView[] }>(path, {
+        token: salesToken,
+      });
+      setAuditEvents(data.events);
+    },
+    [],
+  );
+
   // Initial bootstrap: load tenant, customers, conversations, products, orders
   useEffect(() => {
     void (async () => {
@@ -213,6 +235,17 @@ export function App() {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [activeConversationId, boot, refreshConversation, refreshOrders]);
+
+  // Load audit events when switching to Audit tab
+  useEffect(() => {
+    if (!boot || tab !== 'audit') return;
+    void loadAudit(boot.tokens.sales, auditOrderId).catch((err) => {
+      notify(
+        err instanceof Error ? err.message : 'Không tải được nhật ký hoạt động',
+        true,
+      );
+    });
+  }, [auditOrderId, boot, loadAudit, notify, tab]);
 
   // Auto-scroll chat & stop debounced typing indicator when a new outbound message arrives
   useEffect(() => {
@@ -631,6 +664,31 @@ export function App() {
     });
   };
 
+  const handleSelectOrderFromTable = (order: OrderView) => {
+    if (!boot) return;
+    const conv = boot.conversations.find((c) => c.id === order.conversation_id);
+    if (conv) {
+      setSelectedCustomerId(conv.customer_id);
+      setConvIdByCustomer((prev) => ({
+        ...prev,
+        [conv.customer_id]: conv.id,
+      }));
+    } else if (order.customer_name) {
+      const cust = boot.customers.find((c) => c.name === order.customer_name);
+      if (cust) {
+        setSelectedCustomerId(cust.id);
+        if (order.conversation_id) {
+          setConvIdByCustomer((prev) => ({
+            ...prev,
+            [cust.id]: order.conversation_id!,
+          }));
+        }
+      }
+    }
+    setTab('inbox');
+    setView('inspect');
+  };
+
   const tenantShortName = useMemo(() => {
     if (!boot) return 'Đang kết nối…';
     const full = boot.tenant.name;
@@ -659,14 +717,44 @@ export function App() {
         <nav className="topnav" aria-label="Điều hướng">
           <button
             type="button"
-            className="nav-tab active"
-            aria-current="page"
-            onClick={() => setView('')}
+            className={`nav-tab ${tab === 'inbox' ? 'active' : ''}`}
+            aria-current={tab === 'inbox' ? 'page' : undefined}
+            onClick={() => {
+              setTab('inbox');
+              setView('');
+            }}
           >
             Hộp thư
             {awaitingReviewCount > 0 && (
               <span className="nav-count num">{awaitingReviewCount}</span>
             )}
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${tab === 'orders' ? 'active' : ''}`}
+            aria-current={tab === 'orders' ? 'page' : undefined}
+            onClick={() => setTab('orders')}
+          >
+            Đơn hàng
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${tab === 'search' ? 'active' : ''}`}
+            aria-current={tab === 'search' ? 'page' : undefined}
+            onClick={() => setTab('search')}
+          >
+            Sản phẩm
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${tab === 'audit' ? 'active' : ''}`}
+            aria-current={tab === 'audit' ? 'page' : undefined}
+            onClick={() => {
+              setAuditOrderId(null);
+              setTab('audit');
+            }}
+          >
+            Nhật ký
           </button>
         </nav>
         <div className="top-right">
@@ -678,393 +766,431 @@ export function App() {
         </div>
       </header>
 
-      <main className={`workspace ${view}`} id="ws">
-        {/* Column 1: Customer conversation list */}
-        <aside className="list">
-          <div className="list-head">
-            <span>Hội thoại</span>
-            <span className="muted">
-              {boot ? `${boot.customers.length} khách` : '…'}
-            </span>
-          </div>
-          <div className="thread-list">
-            {sortedCustomers.map((c) => {
-              const isActive = c.id === selectedCustomerId;
-              const ord = latestOrderByCustomer.get(c.id) ?? null;
-              const cid = convIdByCustomer[c.id];
-              const summaryConv = boot?.conversations.find(
-                (cv) => cv.id === cid,
-              );
-              const activeLastMsg =
-                isActive && messages.length > 0
-                  ? messages[messages.length - 1]
-                  : null;
-              const previewText =
-                activeLastMsg?.text ??
-                summaryConv?.lastMessage?.text ??
-                'Chưa có tin nhắn';
-              const previewTime = formatTime(
-                activeLastMsg?.created_at ??
-                  summaryConv?.lastMessage?.created_at,
-              );
-              const rowReview = ord?.status === 'awaiting_review';
-              const rowUnseen = ord?.unseen_customer_messages_count ?? 0;
-
-              return (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`th ${isActive ? 'active' : ''}`}
-                  aria-pressed={isActive}
-                  onClick={() => {
-                    setSelectedCustomerId(c.id);
-                    setView('');
-                  }}
-                >
-                  <span className="th-top">
-                    <span className="th-name">{c.name}</span>
-                    <span className="th-time num">{previewTime}</span>
-                  </span>
-                  <span className="th-prev">{previewText}</span>
-                  <span className={`th-bottom ${rowReview ? 'need' : ''}`}>
-                    <span>
-                      {rowReview
-                        ? 'Cần duyệt'
-                        : ord
-                          ? statusInfo(ord.status).label
-                          : 'Chưa có đơn'}
-                    </span>
-                    {rowUnseen > 0 && <span>+{rowUnseen} tin mới</span>}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </aside>
-
-        {/* Column 2: Chat stream + Simulator + Sales Composer */}
-        <section className="chat-col" aria-label="Hội thoại">
-          <div className="pane-bar">
-            <button
-              type="button"
-              className="btn btn-sm mobile-tabs"
-              aria-label="Hội thoại"
-              onClick={() => setView('browse')}
-            >
-              <BackIcon />
-            </button>
-            <div className="cust-row">
-              <div className="avatar">
-                {activeCustomer ? customerInitials(activeCustomer.name) : '—'}
-              </div>
-              <div>
-                <div className="cust-name">
-                  {activeCustomer?.name ?? 'Chọn khách hàng'}
-                </div>
-                <div className="cust-meta">
-                  <span
-                    className={`dot dot-${isBotPaused || isReview ? 'amber' : 'green'}`}
-                  />
-                  {isReview
-                    ? 'Chờ duyệt · Bot tạm dừng'
-                    : isBotPaused
-                      ? 'Linh đang tiếp quản'
-                      : 'Bot đang trả lời'}
-                </div>
-              </div>
-            </div>
-            {activeConversationId && !isReview && (
-              <button
-                type="button"
-                className="btn btn-sm btn-outline"
-                onClick={() => void toggleBotMode()}
-              >
-                {isBotPaused ? 'Bật lại bot' : 'Tiếp quản'}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-sm btn-outline jump"
-              onClick={() => setView('inspect')}
-            >
-              Đơn{' '}
-              {latestOrder ? (
-                <span className="num">{formatVnd(latestOrder.total_vnd)}</span>
-              ) : null}
-            </button>
-          </div>
-
-          <div className="messages" id="msgs" role="log">
-            {messages.length === 0 && (
-              <div className="empty">
-                <strong>Chưa có tin nhắn</strong>
+      <main
+        className={`workspace ${tab === 'inbox' ? view : 'single'}`}
+        id="ws"
+      >
+        {tab === 'inbox' && (
+          <>
+            {/* Column 1: Customer conversation list */}
+            <aside className="list">
+              <div className="list-head">
+                <span>Hội thoại</span>
                 <span className="muted">
-                  Dùng khung Giả lập khách bên dưới để gửi tin đặt hàng đầu
-                  tiên.
+                  {boot ? `${boot.customers.length} khách` : '…'}
                 </span>
               </div>
-            )}
+              <div className="thread-list">
+                {sortedCustomers.map((c) => {
+                  const isActive = c.id === selectedCustomerId;
+                  const ord = latestOrderByCustomer.get(c.id) ?? null;
+                  const cid = convIdByCustomer[c.id];
+                  const summaryConv = boot?.conversations.find(
+                    (cv) => cv.id === cid,
+                  );
+                  const activeLastMsg =
+                    isActive && messages.length > 0
+                      ? messages[messages.length - 1]
+                      : null;
+                  const previewText =
+                    activeLastMsg?.text ??
+                    summaryConv?.lastMessage?.text ??
+                    'Chưa có tin nhắn';
+                  const previewTime = formatTime(
+                    activeLastMsg?.created_at ??
+                      summaryConv?.lastMessage?.created_at,
+                  );
+                  const rowReview = ord?.status === 'awaiting_review';
+                  const rowUnseen = ord?.unseen_customer_messages_count ?? 0;
 
-            {messages.map((m: ChatMessage) => {
-              const inbound = m.direction === 'inbound';
-              const hasLinkedLine =
-                inbound &&
-                Boolean(
-                  latestOrder?.lines.some(
-                    (l) =>
-                      findSourceMessageId(messages, l, lastProcessedSeq) ===
-                      m.id,
-                  ),
-                );
-              const showUnseenDivider =
-                effectiveUnseenCount > 0 && m.id === firstUnseenMsgId;
-              const showConfirm =
-                m.id === draftMessageId &&
-                latestOrder?.status === 'awaiting_customer';
-              const senderPrefix = inbound
-                ? ''
-                : m.channel === 'sales'
-                  ? 'Linh · '
-                  : 'Figaro · ';
-              const isFlashed = flashedMsgId === m.id;
-
-              return (
-                <div key={m.id} style={{ display: 'contents' }}>
-                  {showUnseenDivider && (
-                    <div className="new-divider">Tin mới sau khi xác nhận</div>
-                  )}
-                  <div
-                    id={`msg-${m.id}`}
-                    className={`msg ${inbound ? 'in' : 'out'} ${isFlashed ? 'flash' : ''}`}
-                  >
-                    {hasLinkedLine ? (
-                      <button
-                        type="button"
-                        className="bub"
-                        title="Xem sản phẩm trong đơn"
-                        onClick={() => flashLinesForMessage(m.id)}
-                      >
-                        {m.text}
-                      </button>
-                    ) : (
-                      <div className="bub">{m.text}</div>
-                    )}
-                    <div className="msg-time num">
-                      {senderPrefix}
-                      {formatTime(m.created_at)}
-                    </div>
-                    {showConfirm && latestOrder && (
-                      <div className="confirmation">
-                        <span className="cust-meta">
-                          Bản {latestOrder.version}
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className={`th ${isActive ? 'active' : ''}`}
+                      aria-pressed={isActive}
+                      onClick={() => {
+                        setSelectedCustomerId(c.id);
+                        setView('');
+                      }}
+                    >
+                      <span className="th-top">
+                        <span className="th-name">{c.name}</span>
+                        <span className="th-time num">{previewTime}</span>
+                      </span>
+                      <span className="th-prev">{previewText}</span>
+                      <span className={`th-bottom ${rowReview ? 'need' : ''}`}>
+                        <span>
+                          {rowReview
+                            ? 'Cần duyệt'
+                            : ord
+                              ? statusInfo(ord.status).label
+                              : 'Chưa có đơn'}
                         </span>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-text"
-                          disabled={busyOrderAction}
-                          onClick={handleCustomerCancel}
-                        >
-                          {armedAction === 'drop'
-                            ? 'Xác nhận khách hủy'
-                            : 'Khách hủy'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          disabled={
-                            busyOrderAction ||
-                            waitingDebouncedReply ||
-                            editingLineNo !== null
-                          }
-                          onClick={() => void handleCustomerConfirm()}
-                        >
-                          Khách xác nhận
-                        </button>
-                      </div>
-                    )}
+                        {rowUnseen > 0 && <span>+{rowUnseen} tin mới</span>}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </aside>
+
+            {/* Column 2: Chat stream + Simulator + Sales Composer */}
+            <section className="chat-col" aria-label="Hội thoại">
+              <div className="pane-bar">
+                <button
+                  type="button"
+                  className="btn btn-sm mobile-tabs"
+                  aria-label="Hội thoại"
+                  onClick={() => setView('browse')}
+                >
+                  <BackIcon />
+                </button>
+                <div className="cust-row">
+                  <div className="avatar">
+                    {activeCustomer
+                      ? customerInitials(activeCustomer.name)
+                      : '—'}
+                  </div>
+                  <div>
+                    <div className="cust-name">
+                      {activeCustomer?.name ?? 'Chọn khách hàng'}
+                    </div>
+                    <div className="cust-meta">
+                      <span
+                        className={`dot dot-${isBotPaused || isReview ? 'amber' : 'green'}`}
+                      />
+                      {isReview
+                        ? 'Chờ duyệt · Bot tạm dừng'
+                        : isBotPaused
+                          ? 'Linh đang tiếp quản'
+                          : 'Bot đang trả lời'}
+                    </div>
                   </div>
                 </div>
-              );
-            })}
+                {activeConversationId && !isReview && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline"
+                    onClick={() => void toggleBotMode()}
+                  >
+                    {isBotPaused ? 'Bật lại bot' : 'Tiếp quản'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline jump"
+                  onClick={() => setView('inspect')}
+                >
+                  Đơn{' '}
+                  {latestOrder ? (
+                    <span className="num">
+                      {formatVnd(latestOrder.total_vnd)}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
 
-            {waitingDebouncedReply && (
-              <div className="cust-meta">Đang gom tin…</div>
-            )}
-            <div ref={messagesEndRef} />
-          </div>
+              <div className="messages" id="msgs" role="log">
+                {messages.length === 0 && (
+                  <div className="empty">
+                    <strong>Chưa có tin nhắn</strong>
+                    <span className="muted">
+                      Dùng khung Giả lập khách bên dưới để gửi tin đặt hàng đầu
+                      tiên.
+                    </span>
+                  </div>
+                )}
 
-          {/* Collapsible Customer Simulator */}
-          <details
-            className="sim"
-            open={simulatorOpen}
-            onToggle={(e) => setSimulatorOpen(e.currentTarget.open)}
-          >
-            <summary>
-              Giả lập khách <span>{activeCustomer?.name ?? ''}</span>
-            </summary>
-            <div className="sim-options">
-              <select
-                aria-label="Tin nhắn mẫu"
-                value=""
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (!val || !selectedCustomerId) return;
-                  setCustDrafts((prev) => ({
-                    ...prev,
-                    [selectedCustomerId]: val,
-                  }));
-                  custInputRef.current?.focus();
-                }}
+                {messages.map((m: ChatMessage) => {
+                  const inbound = m.direction === 'inbound';
+                  const hasLinkedLine =
+                    inbound &&
+                    Boolean(
+                      latestOrder?.lines.some(
+                        (l) =>
+                          findSourceMessageId(messages, l, lastProcessedSeq) ===
+                          m.id,
+                      ),
+                    );
+                  const showUnseenDivider =
+                    effectiveUnseenCount > 0 && m.id === firstUnseenMsgId;
+                  const showConfirm =
+                    m.id === draftMessageId &&
+                    latestOrder?.status === 'awaiting_customer';
+                  const senderPrefix = inbound
+                    ? ''
+                    : m.channel === 'sales'
+                      ? 'Linh · '
+                      : 'Figaro · ';
+                  const isFlashed = flashedMsgId === m.id;
+
+                  return (
+                    <div key={m.id} style={{ display: 'contents' }}>
+                      {showUnseenDivider && (
+                        <div className="new-divider">
+                          Tin mới sau khi xác nhận
+                        </div>
+                      )}
+                      <div
+                        id={`msg-${m.id}`}
+                        className={`msg ${inbound ? 'in' : 'out'} ${isFlashed ? 'flash' : ''}`}
+                      >
+                        {hasLinkedLine ? (
+                          <button
+                            type="button"
+                            className="bub"
+                            title="Xem sản phẩm trong đơn"
+                            onClick={() => flashLinesForMessage(m.id)}
+                          >
+                            {m.text}
+                          </button>
+                        ) : (
+                          <div className="bub">{m.text}</div>
+                        )}
+                        <div className="msg-time num">
+                          {senderPrefix}
+                          {formatTime(m.created_at)}
+                        </div>
+                        {showConfirm && latestOrder && (
+                          <div className="confirmation">
+                            <span className="cust-meta">
+                              Bản {latestOrder.version}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-text"
+                              disabled={busyOrderAction}
+                              onClick={handleCustomerCancel}
+                            >
+                              {armedAction === 'drop'
+                                ? 'Xác nhận khách hủy'
+                                : 'Khách hủy'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={
+                                busyOrderAction ||
+                                waitingDebouncedReply ||
+                                editingLineNo !== null
+                              }
+                              onClick={() => void handleCustomerConfirm()}
+                            >
+                              Khách xác nhận
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {waitingDebouncedReply && (
+                  <div className="cust-meta">Đang gom tin…</div>
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Collapsible Customer Simulator */}
+              <details
+                className="sim"
+                open={simulatorOpen}
+                onToggle={(e) => setSimulatorOpen(e.currentTarget.open)}
               >
-                <option value="">Chọn tin mẫu…</option>
-                {QUICK_PROMPTS.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={processImmediately}
-                  onChange={(e) => setProcessImmediately(e.target.checked)}
-                />
-                Xử lý ngay
-              </label>
-            </div>
-            <form
-              className="sim-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void sendAsCustomer();
-              }}
-            >
-              <input
-                ref={custInputRef}
-                className="sim-input"
-                aria-label="Tin của khách"
-                autoComplete="off"
-                placeholder="Nhập tin của khách…"
-                value={
-                  selectedCustomerId
-                    ? (custDrafts[selectedCustomerId] ?? '')
-                    : ''
-                }
-                onChange={(e) => {
-                  if (!selectedCustomerId) return;
-                  const val = e.target.value;
-                  setCustDrafts((prev) => ({
-                    ...prev,
-                    [selectedCustomerId]: val,
-                  }));
+                <summary>
+                  Giả lập khách <span>{activeCustomer?.name ?? ''}</span>
+                </summary>
+                <div className="sim-options">
+                  <select
+                    aria-label="Tin nhắn mẫu"
+                    value=""
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val || !selectedCustomerId) return;
+                      setCustDrafts((prev) => ({
+                        ...prev,
+                        [selectedCustomerId]: val,
+                      }));
+                      custInputRef.current?.focus();
+                    }}
+                  >
+                    <option value="">Chọn tin mẫu…</option>
+                    {QUICK_PROMPTS.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={processImmediately}
+                      onChange={(e) => setProcessImmediately(e.target.checked)}
+                    />
+                    Xử lý ngay
+                  </label>
+                </div>
+                <form
+                  className="sim-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void sendAsCustomer();
+                  }}
+                >
+                  <input
+                    ref={custInputRef}
+                    className="sim-input"
+                    aria-label="Tin của khách"
+                    autoComplete="off"
+                    placeholder="Nhập tin của khách…"
+                    value={
+                      selectedCustomerId
+                        ? (custDrafts[selectedCustomerId] ?? '')
+                        : ''
+                    }
+                    onChange={(e) => {
+                      if (!selectedCustomerId) return;
+                      const val = e.target.value;
+                      setCustDrafts((prev) => ({
+                        ...prev,
+                        [selectedCustomerId]: val,
+                      }));
+                    }}
+                    disabled={sendingCust || !activeCustomerToken}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-outline"
+                    disabled={sendingCust || !activeCustomerToken}
+                  >
+                    {sendingCust ? 'Đang gửi…' : 'Gửi tin thử'}
+                  </button>
+                </form>
+              </details>
+
+              {/* Fixed bottom Sales Composer */}
+              <div className="composer-wrap">
+                <form
+                  className="composer-row"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void sendAsSales();
+                  }}
+                >
+                  <input
+                    ref={salesInputRef}
+                    className="composer-input"
+                    aria-label="Trả lời với vai Linh"
+                    autoComplete="off"
+                    placeholder={
+                      !activeConversationId
+                        ? 'Gửi tin thử từ khách để bắt đầu hội thoại…'
+                        : isBotPaused || isReview
+                          ? 'Trả lời khách…'
+                          : 'Trả lời khách và tạm dừng bot…'
+                    }
+                    value={
+                      selectedCustomerId
+                        ? (salesDrafts[selectedCustomerId] ?? '')
+                        : ''
+                    }
+                    onChange={(e) => {
+                      if (!selectedCustomerId) return;
+                      const val = e.target.value;
+                      setSalesDrafts((prev) => ({
+                        ...prev,
+                        [selectedCustomerId]: val,
+                      }));
+                    }}
+                    disabled={sendingSales || !activeConversationId}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={sendingSales || !activeConversationId}
+                  >
+                    Gửi <SendIcon />
+                  </button>
+                </form>
+              </div>
+            </section>
+
+            {/* Column 3: Floating Order Slip card (exposes #F4F2F5 ground below) */}
+            <section className="order-col" aria-label="Chi tiết đơn hàng">
+              <OrderSlip
+                order={latestOrder}
+                customerName={activeCustomer?.name ?? ''}
+                customerTier={activeCustomer?.tier ?? 'standard'}
+                messages={messages}
+                lastProcessedSeq={lastProcessedSeq}
+                unseenCount={effectiveUnseenCount}
+                hasReadNew={hasReadNew}
+                products={products}
+                checkedLines={checkedLines}
+                armedAction={armedAction}
+                busyAction={busyOrderAction}
+                slipError={slipError}
+                flashedLineNos={flashedLineNos}
+                editingLineNo={editingLineNo}
+                onBackToChat={() => setView('')}
+                onJumpToMessage={flashMessage}
+                onViewUnseen={() => {
+                  if (unseenBatchKey) setReadNewKey(unseenBatchKey);
+                  if (firstUnseenMsgId) flashMessage(firstUnseenMsgId);
                 }}
-                disabled={sendingCust || !activeCustomerToken}
+                onAckUnseen={() => {
+                  if (unseenBatchKey) {
+                    setAckedUnseenKeys((prev) => ({
+                      ...prev,
+                      [unseenBatchKey]: true,
+                    }));
+                  }
+                }}
+                onCheckLine={(key) =>
+                  setCheckedLines((prev) => ({ ...prev, [key]: true }))
+                }
+                onStartEdit={(lineNo) => {
+                  clearArmed();
+                  setSlipError(null);
+                  setEditingLineNo(lineNo);
+                }}
+                onSaveEdit={handleSaveLineEdit}
+                onApprove={() => void handleApprove()}
+                onReject={handleReject}
+                onCancel={handleSalesCancel}
+                onOpenAudit={(oid) => {
+                  clearArmed();
+                  setAuditOrderId(oid);
+                  setTab('audit');
+                }}
               />
-              <button
-                type="submit"
-                className="btn btn-outline"
-                disabled={sendingCust || !activeCustomerToken}
-              >
-                {sendingCust ? 'Đang gửi…' : 'Gửi tin thử'}
-              </button>
-            </form>
-          </details>
+            </section>
+          </>
+        )}
 
-          {/* Fixed bottom Sales Composer */}
-          <div className="composer-wrap">
-            <form
-              className="composer-row"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void sendAsSales();
-              }}
-            >
-              <input
-                ref={salesInputRef}
-                className="composer-input"
-                aria-label="Trả lời với vai Linh"
-                autoComplete="off"
-                placeholder={
-                  !activeConversationId
-                    ? 'Gửi tin thử từ khách để bắt đầu hội thoại…'
-                    : isBotPaused || isReview
-                      ? 'Trả lời khách…'
-                      : 'Trả lời khách và tạm dừng bot…'
-                }
-                value={
-                  selectedCustomerId
-                    ? (salesDrafts[selectedCustomerId] ?? '')
-                    : ''
-                }
-                onChange={(e) => {
-                  if (!selectedCustomerId) return;
-                  const val = e.target.value;
-                  setSalesDrafts((prev) => ({
-                    ...prev,
-                    [selectedCustomerId]: val,
-                  }));
-                }}
-                disabled={sendingSales || !activeConversationId}
-              />
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={sendingSales || !activeConversationId}
-              >
-                Gửi <SendIcon />
-              </button>
-            </form>
-          </div>
-        </section>
-
-        {/* Column 3: Floating Order Slip card (exposes #F4F2F5 ground below) */}
-        <section className="order-col" aria-label="Chi tiết đơn hàng">
-          <OrderSlip
-            order={latestOrder}
-            customerName={activeCustomer?.name ?? ''}
-            customerTier={activeCustomer?.tier ?? 'standard'}
-            messages={messages}
-            lastProcessedSeq={lastProcessedSeq}
-            unseenCount={effectiveUnseenCount}
-            hasReadNew={hasReadNew}
-            products={products}
-            checkedLines={checkedLines}
-            armedAction={armedAction}
-            busyAction={busyOrderAction}
-            slipError={slipError}
-            flashedLineNos={flashedLineNos}
-            editingLineNo={editingLineNo}
-            onBackToChat={() => setView('')}
-            onJumpToMessage={flashMessage}
-            onViewUnseen={() => {
-              if (unseenBatchKey) setReadNewKey(unseenBatchKey);
-              if (firstUnseenMsgId) flashMessage(firstUnseenMsgId);
-            }}
-            onAckUnseen={() => {
-              if (unseenBatchKey) {
-                setAckedUnseenKeys((prev) => ({
-                  ...prev,
-                  [unseenBatchKey]: true,
-                }));
-              }
-            }}
-            onCheckLine={(key) =>
-              setCheckedLines((prev) => ({ ...prev, [key]: true }))
-            }
-            onStartEdit={(lineNo) => {
-              clearArmed();
-              setSlipError(null);
-              setEditingLineNo(lineNo);
-            }}
-            onSaveEdit={handleSaveLineEdit}
-            onApprove={() => void handleApprove()}
-            onReject={handleReject}
-            onCancel={handleSalesCancel}
-            onOpenAudit={(oid) => {
-              notify(`Mã đơn hàng: ${oid}`);
-            }}
+        {tab === 'orders' && (
+          <OrdersView
+            orders={allOrders}
+            onSelectOrder={handleSelectOrderFromTable}
           />
-        </section>
+        )}
+
+        {tab === 'search' && boot && (
+          <ProductsView salesToken={boot.tokens.sales} products={products} />
+        )}
+
+        {tab === 'audit' && (
+          <AuditView
+            events={auditEvents}
+            auditOrderId={auditOrderId}
+            onReturnToOrder={() => {
+              setTab('inbox');
+              setView('inspect');
+            }}
+            onShowAllEvents={() => setAuditOrderId(null)}
+          />
+        )}
       </main>
 
       <div
