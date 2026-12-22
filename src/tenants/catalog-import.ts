@@ -208,7 +208,7 @@ export async function importCatalogCsv(
       ? await trx
           .selectFrom('products')
           .innerJoin('inventory', 'inventory.product_id', 'products.id')
-          .select(['products.sku', 'inventory.reserved'])
+          .select(['products.sku', 'inventory.on_hand', 'inventory.reserved'])
           .where('products.sku', 'in', skusInCsv)
           .where('inventory.warehouse_id', '=', input.warehouseId)
           .execute()
@@ -216,6 +216,7 @@ export async function importCatalogCsv(
   const reservedBySku = new Map(
     existingInvRows.map((r) => [r.sku, r.reserved]),
   );
+  const onHandBySku = new Map(existingInvRows.map((r) => [r.sku, r.on_hand]));
   for (const { rowNum, data } of parsed) {
     const reserved = reservedBySku.get(data.sku) ?? 0;
     if (data.on_hand < reserved) {
@@ -265,6 +266,8 @@ export async function importCatalogCsv(
     }
 
     if (!inventorySeen.has(productId)) {
+      const prevOnHand = onHandBySku.get(data.sku);
+      const delta = data.on_hand - (prevOnHand ?? 0);
       await trx
         .insertInto('inventory')
         .values({
@@ -280,6 +283,21 @@ export async function importCatalogCsv(
           }),
         )
         .execute();
+      if (delta !== 0) {
+        await trx
+          .insertInto('stock_movements')
+          .values({
+            tenant_id: input.tenantId,
+            product_id: productId,
+            warehouse_id: input.warehouseId,
+            qty: delta,
+            type: prevOnHand === undefined ? 'opening' : 'adjust',
+            order_id: null,
+            reason: 'catalog_import',
+            actor: 'system:catalog_import',
+          })
+          .execute();
+      }
       inventorySeen.add(productId);
     }
 

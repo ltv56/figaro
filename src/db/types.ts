@@ -209,6 +209,19 @@ export interface UsersTable {
   updated_at: Timestamp;
 }
 
+export interface StockMovementsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  product_id: string;
+  warehouse_id: string;
+  qty: number;
+  type: string;
+  order_id: string | null;
+  reason: string | null;
+  actor: string;
+  created_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -228,4 +241,5 @@ export interface Database {
   idempotency_keys: IdempotencyKeysTable;
   tenant_webhook_secrets: TenantWebhookSecretsTable;
   users: UsersTable;
+  stock_movements: StockMovementsTable;
 }
