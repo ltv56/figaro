@@ -43,7 +43,12 @@ import {
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
-import { deliverOrder, returnOrder, shipOrder } from '../orders/fulfillment.js';
+import {
+  deliverOrder,
+  listFulfillmentOrders,
+  returnOrder,
+  shipOrder,
+} from '../orders/fulfillment.js';
 import { createManualOrder } from '../orders/manual-order.js';
 import {
   salesEditOrderLine,
@@ -94,6 +99,10 @@ const UpdateStaffSchema = z
 const PageSchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(100),
   offset: z.coerce.number().int().min(0).default(0),
+});
+
+const FulfillmentQuerySchema = PageSchema.extend({
+  status: z.enum(['confirmed', 'shipping']).default('confirmed'),
 });
 
 const WebhookChatSchema = z.object({
@@ -854,6 +863,21 @@ export class FigaroController {
       overrideReason: parsed.overrideReason,
       boss: rt.boss,
     });
+  }
+
+  @Get('fulfillment/orders')
+  async fulfillmentOrders(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    const parsed = FulfillmentQuerySchema.parse(query);
+    return {
+      orders: await listFulfillmentOrders(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        ...parsed,
+      }),
+    };
   }
 
   @Post('orders/:id/ship')
