@@ -8,6 +8,7 @@ import {
 import { ZodError } from 'zod';
 import { ConversationNotFoundError } from '../conversation/worker.js';
 import {
+  CreditLimitExceededError,
   IdempotencyKeyMismatchError,
   InsufficientStockError,
 } from '../orders/approve.js';
@@ -64,6 +65,11 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       title = 'Insufficient Stock';
       detail = exception.message;
       extra['shortfalls'] = exception.shortfalls;
+    } else if (exception instanceof CreditLimitExceededError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Credit Limit Exceeded';
+      detail = exception.message;
+      Object.assign(extra, exception.details);
     } else if (exception instanceof OrderNotFoundError) {
       status = HttpStatus.NOT_FOUND;
       title = 'Order Not Found';

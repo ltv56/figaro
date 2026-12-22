@@ -45,6 +45,7 @@ describe('Customer Ledger & Invariants 10-11: delivery debits, idempotent paymen
   let baseUrl: string;
   let tenantId: string;
   let customerId: string;
+  let customerTier: string;
   let productId: string;
   let unitId: string;
   let unitPrice: number;
@@ -81,6 +82,7 @@ describe('Customer Ledger & Invariants 10-11: delivery debits, idempotent paymen
       .limit(1)
       .executeTakeFirstOrThrow();
     customerId = customer.id;
+    customerTier = customer.tier;
 
     const unit = await ownerDb
       .selectFrom('product_units')
@@ -299,5 +301,162 @@ describe('Customer Ledger & Invariants 10-11: delivery debits, idempotent paymen
         trx.deleteFrom('customer_ledger').where('id', '=', entryId).execute(),
       ),
     ).rejects.toMatchObject({ code: '42501' });
+  });
+
+  test('4. Invariant 9: 10 concurrent approvals for a customer with credit limit for 3 allow exactly 3; admin override requires reason', async () => {
+    const freshCustomer = await ownerDb
+      .insertInto('customers')
+      .values({
+        tenant_id: tenantId,
+        name: 'Quán Hạn Mức Test',
+        phone: `0999${Math.floor(100000 + Math.random() * 899999)}`,
+        tier: customerTier,
+        channel_user_id: null,
+        credit_limit_vnd: unitPrice * 3,
+      })
+      .returning(['id'])
+      .executeTakeFirstOrThrow();
+
+    await ownerDb
+      .updateTable('inventory')
+      .set({ on_hand: 1000 })
+      .where('tenant_id', '=', tenantId)
+      .where('product_id', '=', productId)
+      .execute();
+
+    const orderIds: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const ord = await createManualOrder(tenantDb, {
+        tenantId,
+        customerId: freshCustomer.id,
+        lines: [{ productId, productUnitId: unitId, qty: 1 }],
+        idempotencyKey: `cl-ord-${i}-${randomUUID()}`,
+        actor: 'sales:cl',
+      });
+      orderIds.push(ord.orderId);
+    }
+
+    const results = await Promise.allSettled(
+      orderIds.map((id, i) =>
+        approveOrder(tenantDb, {
+          tenantId,
+          orderId: id,
+          expectedVersion: 1,
+          idempotencyKey: `cl-app-${i}-${randomUUID()}`,
+          actor: 'sales:cl',
+        }),
+      ),
+    );
+
+    const succeeded = results.filter((r) => r.status === 'fulfilled');
+    const failed = results.filter((r) => r.status === 'rejected');
+    expect(succeeded).toHaveLength(3);
+    expect(failed).toHaveLength(7);
+
+    const remaining = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('orders')
+        .select(['id', 'version'])
+        .where('customer_id', '=', freshCustomer.id)
+        .where('status', '=', 'awaiting_review')
+        .limit(1)
+        .executeTakeFirstOrThrow(),
+    );
+
+    const salesOver = await fetch(`${baseUrl}/orders/${remaining.id}/approve`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${salesToken}`,
+        'idempotency-key': `ov-sales-${randomUUID()}`,
+        'if-match': String(remaining.version),
+      },
+    });
+    expect(salesOver.status).toBe(409);
+    const overBody = (await salesOver.json()) as {
+      creditLimitVnd?: number;
+      projectedExposureVnd?: number;
+    };
+    expect(overBody.creditLimitVnd).toBe(unitPrice * 3);
+    expect(overBody.projectedExposureVnd).toBe(unitPrice * 4);
+
+    const salesTryOverride = await fetch(
+      `${baseUrl}/orders/${remaining.id}/approve`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${salesToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `ov-sales2-${randomUUID()}`,
+          'if-match': String(remaining.version),
+        },
+        body: JSON.stringify({
+          overrideCreditLimit: true,
+          overrideReason: 'trying to bypass',
+        }),
+      },
+    );
+    expect(salesTryOverride.status).toBe(403);
+
+    await createUser(tenantDb, {
+      tenantId,
+      email: 'admin-cl@minhan.local',
+      password: 'AdminPassword#123',
+      role: 'admin',
+    });
+    const adminToken = (
+      (await (
+        await fetch(`${baseUrl}/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            tenantSlug: 'minh-an',
+            email: 'admin-cl@minhan.local',
+            password: 'AdminPassword#123',
+          }),
+        })
+      ).json()) as { token: string }
+    ).token;
+
+    const adminNoReason = await fetch(
+      `${baseUrl}/orders/${remaining.id}/approve`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `ov-adm1-${randomUUID()}`,
+          'if-match': String(remaining.version),
+        },
+        body: JSON.stringify({ overrideCreditLimit: true }),
+      },
+    );
+    expect(adminNoReason.status).toBe(400);
+
+    const adminOk = await fetch(`${baseUrl}/orders/${remaining.id}/approve`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `ov-adm2-${randomUUID()}`,
+        'if-match': String(remaining.version),
+      },
+      body: JSON.stringify({
+        overrideCreditLimit: true,
+        overrideReason: 'khách VIP cam kết thanh toán cuối tuần',
+      }),
+    });
+    expect(adminOk.status).toBe(200);
+
+    const audit = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('audit_events')
+        .select(['payload'])
+        .where('order_id', '=', remaining.id)
+        .where('type', '=', 'order.approved')
+        .executeTakeFirstOrThrow(),
+    );
+    expect(audit.payload['creditLimitOverride']).toMatchObject({
+      reason: 'khách VIP cam kết thanh toán cuối tuần',
+    });
   });
 });
