@@ -102,6 +102,21 @@ export async function validateEvalDataset(options: {
         }
       }
     }
+
+    for (const cl of c.clarification?.expected_lines ?? []) {
+      const validUnits = unitsBySku.get(cl.sku);
+      if (!validUnits) {
+        errors.push(
+          `Case ${c.id}: clarification sku "${cl.sku}" not found in catalog`,
+        );
+        continue;
+      }
+      if (cl.unit !== null && !validUnits.has(normalizeVietnamese(cl.unit))) {
+        errors.push(
+          `Case ${c.id}: clarification unit "${cl.unit}" not valid for sku "${cl.sku}"`,
+        );
+      }
+    }
   }
 
   return {

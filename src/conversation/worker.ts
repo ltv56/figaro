@@ -191,10 +191,15 @@ export async function processConversationTurn(
         .select([
           'order_lines.line_no',
           'order_lines.raw_text',
+          'order_lines.product_query',
           'order_lines.match_status',
+          'order_lines.match_score',
           'order_lines.qty',
+          'order_lines.product_unit_id',
+          'order_lines.unit_price_vnd',
           'order_lines.candidates',
           'product_units.unit_name',
+          'products.id as product_id',
           'products.name as product_name',
         ])
         .where('order_lines.order_id', '=', openOrder.id)
@@ -219,7 +224,12 @@ export async function processConversationTurn(
         openOrderLines.push({
           lineNo: l.line_no,
           rawText: l.raw_text,
+          productQuery: l.product_query,
           status: l.match_status,
+          productId: l.product_id,
+          productUnitId: l.product_unit_id,
+          unitPriceVnd: l.unit_price_vnd,
+          score: l.match_score,
           selectedProductName: l.product_name ?? undefined,
           qty: l.qty,
           unitName: l.unit_name ?? null,

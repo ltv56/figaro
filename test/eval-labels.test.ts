@@ -5,7 +5,7 @@ import { validateEvalDataset } from '../src/eval/validate-labels.js';
 describe('Eval dataset label & split integrity (300 cases across 2 tenants)', () => {
   const rootDir = process.cwd();
 
-  test('Tenant A (minh-an): 200 cases, zero split leakage, every expected sku & unit valid in catalog', async () => {
+  test('Tenant A (minh-an): 230 cases, zero split leakage, every expected sku & unit valid in catalog', async () => {
     const res = await validateEvalDataset({
       catalogCsvPath: path.join(rootDir, 'data', 'tenant-a-catalog.csv'),
       casesJsonlPath: path.join(rootDir, 'eval', 'cases', 'minh-an.jsonl'),
@@ -13,8 +13,8 @@ describe('Eval dataset label & split integrity (300 cases across 2 tenants)', ()
     });
     expect(res.errors).toEqual([]);
     expect(res.ok).toBe(true);
-    expect(res.totalCases).toBe(200);
-    expect(res.devCount + res.testCount).toBe(200);
+    expect(res.totalCases).toBe(230);
+    expect(res.devCount + res.testCount).toBe(230);
   });
 
   test('Tenant B (phat-dat): 100 cases, zero split leakage, every expected sku & unit valid in catalog', async () => {
