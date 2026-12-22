@@ -18,6 +18,7 @@ import {
 } from '@nestjs/common';
 import { sql } from 'kysely';
 import { z } from 'zod';
+import { authenticateUser } from '../auth/users.js';
 import { ingestInboundMessage } from '../conversation/ingest.js';
 import {
   customerConfirmOrder,
@@ -45,6 +46,12 @@ import {
   ManagedFigaroRuntime,
   type FigaroRuntime,
 } from './runtime.service.js';
+
+const LoginSchema = z.object({
+  tenantSlug: z.string().trim().min(1).max(100),
+  email: z.string().trim().email().max(254),
+  password: z.string().min(1).max(256),
+});
 
 const WebhookChatSchema = z.object({
   customerId: z.string().uuid().optional(),
@@ -126,6 +133,23 @@ export class FigaroController {
 
   private isDemoMode(): boolean {
     return process.env['DEMO_MODE'] === 'true';
+  }
+
+  @Post('auth/login')
+  @HttpCode(200)
+  async login(@Body() body: unknown) {
+    const parsed = LoginSchema.parse(body);
+    this.rateLimit(
+      'LOGIN_RATE_LIMIT_PER_MIN',
+      `login:${parsed.tenantSlug}:${parsed.email.toLowerCase()}`,
+      30,
+    );
+    return authenticateUser(this.rt().tenantDb, {
+      tenantSlug: parsed.tenantSlug,
+      email: parsed.email,
+      password: parsed.password,
+      jwtSecret: this.secret(),
+    });
   }
 
   private rateLimit(envVar: string, key: string, defaultLimit: number): void {

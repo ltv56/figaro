@@ -1,12 +1,14 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 
-export type AuthRole = 'customer' | 'sales' | 'admin';
+export type AuthRole =
+  'customer' | 'sales' | 'warehouse' | 'accountant' | 'admin';
 
 export interface AuthClaims {
   sub: string;
   tenantId: string;
   role: AuthRole;
+  userId?: string;
   customerId?: string;
   exp: number;
 }
@@ -14,7 +16,8 @@ export interface AuthClaims {
 const ClaimsSchema = z.object({
   sub: z.string().min(1),
   tenantId: z.string().uuid(),
-  role: z.enum(['customer', 'sales', 'admin']),
+  role: z.enum(['customer', 'sales', 'warehouse', 'accountant', 'admin']),
+  userId: z.string().uuid().optional(),
   customerId: z.string().uuid().optional(),
   exp: z.number().int(),
 });

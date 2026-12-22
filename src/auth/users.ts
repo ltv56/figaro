@@ -1,0 +1,162 @@
+import { randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+import { AuthError, signToken, type AuthRole } from '../api/auth.js';
+import type { TenantDb } from '../db/tenant-db.js';
+
+const scrypt = promisify(scryptCb);
+const SCRYPT_KEYLEN = 64;
+const DUMMY_HASH =
+  'scrypt$00000000000000000000000000000000$' + '00'.repeat(SCRYPT_KEYLEN);
+
+export type StaffRole = 'sales' | 'warehouse' | 'accountant' | 'admin';
+
+export interface StaffUserSummary {
+  id: string;
+  tenantId: string;
+  email: string;
+  role: StaffRole;
+  active: boolean;
+}
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  if (password.length < 8 || password.length > 256) {
+    throw new Error('Password must be between 8 and 256 characters');
+  }
+  const salt = randomBytes(16).toString('hex');
+  const derived = (await scrypt(password, salt, SCRYPT_KEYLEN)) as Buffer;
+  return `scrypt$${salt}$${derived.toString('hex')}`;
+}
+
+export async function verifyPassword(
+  password: string,
+  storedHash: string,
+): Promise<boolean> {
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    return false;
+  }
+  const [, salt, hexHash] = parts as [string, string, string];
+  const expected = Buffer.from(hexHash, 'hex');
+  if (expected.length !== SCRYPT_KEYLEN) {
+    return false;
+  }
+  const derived = (await scrypt(password, salt, SCRYPT_KEYLEN)) as Buffer;
+  return timingSafeEqual(derived, expected);
+}
+
+export async function createUser(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    email: string;
+    password: string;
+    role: StaffRole;
+    active?: boolean;
+  },
+): Promise<StaffUserSummary> {
+  const email = normalizeEmail(input.email);
+  const passwordHash = await hashPassword(input.password);
+
+  const row = await tenantDb.withTenant(input.tenantId, (trx) =>
+    trx
+      .insertInto('users')
+      .values({
+        tenant_id: input.tenantId,
+        email,
+        password_hash: passwordHash,
+        role: input.role,
+        active: input.active ?? true,
+      })
+      .returning(['id', 'tenant_id', 'email', 'role', 'active'])
+      .executeTakeFirstOrThrow(),
+  );
+
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    email: row.email,
+    role: row.role as StaffRole,
+    active: row.active,
+  };
+}
+
+export async function authenticateUser(
+  tenantDb: TenantDb,
+  input: {
+    tenantSlug: string;
+    email: string;
+    password: string;
+    jwtSecret: string;
+    ttlSeconds?: number;
+  },
+): Promise<{
+  token: string;
+  expiresInSeconds: number;
+  user: StaffUserSummary;
+}> {
+  const tenantId = await tenantDb.lookupTenantIdBySlug(input.tenantSlug.trim());
+  if (!tenantId) {
+    // Run dummy scrypt to keep timing uniform without leaking tenant existence
+    await verifyPassword(input.password, DUMMY_HASH);
+    throw new AuthError(401, 'Invalid email or password');
+  }
+
+  const email = normalizeEmail(input.email);
+  const user = await tenantDb.withTenant(tenantId, (trx) =>
+    trx
+      .selectFrom('users')
+      .select(['id', 'tenant_id', 'email', 'password_hash', 'role', 'active'])
+      .where('email', '=', email)
+      .executeTakeFirst(),
+  );
+
+  if (!user) {
+    await verifyPassword(input.password, DUMMY_HASH);
+    throw new AuthError(401, 'Invalid email or password');
+  }
+
+  const valid = await verifyPassword(input.password, user.password_hash);
+  if (!valid || !user.active) {
+    throw new AuthError(401, 'Invalid email or password');
+  }
+
+  const ttlSeconds = input.ttlSeconds ?? 3600;
+  const token = signToken(
+    {
+      sub: `user:${user.id}`,
+      userId: user.id,
+      tenantId: user.tenant_id,
+      role: user.role as AuthRole,
+    },
+    { secret: input.jwtSecret, ttlSeconds },
+  );
+
+  await tenantDb.withTenant(tenantId, (trx) =>
+    trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: tenantId,
+        order_id: null,
+        actor: `user:${user.id}`,
+        type: 'user.login',
+        payload: { userId: user.id, role: user.role },
+      })
+      .execute(),
+  );
+
+  return {
+    token,
+    expiresInSeconds: ttlSeconds,
+    user: {
+      id: user.id,
+      tenantId: user.tenant_id,
+      email: user.email,
+      role: user.role as StaffRole,
+      active: user.active,
+    },
+  };
+}
