@@ -147,6 +147,7 @@ export interface StockReservationsTable {
   qty: number;
   created_at: Timestamp;
   released_at: ColumnType<Date | null, Date | string | null | undefined>;
+  closed_reason: ColumnType<string | null, string | null | undefined>;
 }
 
 export interface AuditEventsTable {

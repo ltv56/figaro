@@ -32,6 +32,7 @@ import {
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
+import { shipOrder } from '../orders/fulfillment.js';
 import { createManualOrder } from '../orders/manual-order.js';
 import {
   salesEditOrderLine,
@@ -793,6 +794,28 @@ export class FigaroController {
       idempotencyKey: idempotencyKey.trim(),
       actor: claims.sub,
       boss: rt.boss,
+    });
+  }
+
+  @Post('orders/:id/ship')
+  @HttpCode(200)
+  async ship(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const expectedVersion = parseIfMatch(ifMatch);
+    return shipOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
     });
   }
 
