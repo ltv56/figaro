@@ -23,6 +23,7 @@ import {
   authenticateUser,
   createUser,
   listStaffUsers,
+  updateStaffUser,
 } from '../auth/users.js';
 import { ingestInboundMessage } from '../conversation/ingest.js';
 import {
@@ -78,6 +79,16 @@ const CreateStaffSchema = z.object({
   password: z.string().min(8).max(256),
   role: StaffRoleSchema,
 });
+
+const UpdateStaffSchema = z
+  .object({
+    role: StaffRoleSchema.optional(),
+    active: z.boolean().optional(),
+  })
+  .refine(
+    (v) => v.role !== undefined || v.active !== undefined,
+    'role or active is required',
+  );
 
 const WebhookChatSchema = z.object({
   customerId: z.string().uuid().optional(),
@@ -1158,6 +1169,23 @@ export class FigaroController {
     return {
       users: await listStaffUsers(this.rt().tenantDb, claims.tenantId),
     };
+  }
+
+  @Patch('admin/users/:id')
+  async adminUpdateUser(
+    @Param('id') userId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    const parsed = UpdateStaffSchema.parse(body);
+    return updateStaffUser(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      userId: z.string().uuid().parse(userId),
+      role: parsed.role,
+      active: parsed.active,
+      actor: claims.sub,
+    });
   }
 
   @Put('admin/settings')

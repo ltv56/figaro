@@ -16,6 +16,7 @@ import {
 } from '../src/api/runtime.service.js';
 import { AppModule } from '../src/app.module.js';
 import { runStaffCreate } from '../src/auth/staff-create.js';
+import { createUser, updateStaffUser } from '../src/auth/users.js';
 import {
   bootstrapPgBossOwner,
   createAppBoss,
@@ -224,5 +225,110 @@ describe('Staff administration', () => {
     const sales = await tokenOf('sale@minhan.local', 'SalePassword#1');
     expect((await api('GET', '/admin/users', sales)).status).toBe(403);
     expect((await api('POST', '/admin/users', sales, input)).status).toBe(403);
+  });
+
+  const createStaff = (
+    email: string,
+    role: 'admin' | 'sales',
+    tenant = tenantId,
+  ) =>
+    createUser(tenantDb, {
+      tenantId: tenant,
+      email,
+      password: 'StaffPassword#1',
+      role,
+    });
+
+  test('locking and role changes apply to the next request', async () => {
+    const admin = await adminToken();
+    const staff = await createStaff('moving@minhan.local', 'sales');
+    const token = await tokenOf(staff.email, 'StaffPassword#1');
+    const patch = (body: unknown) =>
+      api('PATCH', `/admin/users/${staff.id}`, admin, body);
+    const queue = () => api('GET', '/review-queue', token);
+
+    expect((await queue()).status).toBe(200);
+    expect((await patch({ role: 'warehouse' })).status).toBe(200);
+    expect((await queue()).status).toBe(403);
+
+    const locked = await patch({ active: false });
+    expect(await locked.json()).toMatchObject({
+      role: 'warehouse',
+      active: false,
+    });
+    expect((await queue()).status).toBe(401);
+
+    expect((await patch({ active: true, role: 'sales' })).status).toBe(200);
+    expect((await queue()).status).toBe(200);
+
+    expect((await patch({})).status).toBe(400);
+    expect(
+      (
+        await api('PATCH', `/admin/users/${randomUUID()}`, admin, {
+          active: false,
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (await api('PATCH', '/admin/users/abc', admin, { active: false })).status,
+    ).toBe(400);
+  });
+
+  test('an admin cannot see or change another tenant staff', async () => {
+    const other = await ownerPool.query<{ id: string }>(
+      `INSERT INTO tenants (slug, name) VALUES ('other', 'Other') RETURNING id`,
+    );
+    const stranger = await createStaff(
+      'stranger@other.local',
+      'sales',
+      other.rows[0]!.id,
+    );
+    const admin = await adminToken();
+
+    const res = await api('PATCH', `/admin/users/${stranger.id}`, admin, {
+      active: false,
+    });
+    expect(res.status).toBe(404);
+    const listed = await api('GET', '/admin/users', admin);
+    expect(await listed.text()).not.toContain('stranger@other.local');
+  });
+
+  test('the last active admin cannot be locked or demoted', async () => {
+    const admin = await adminToken();
+    const { users } = (await (
+      await api('GET', '/admin/users', admin)
+    ).json()) as { users: { id: string; email: string }[] };
+    const boss = users.find((u) => u.email === 'boss@minhan.local')!;
+
+    for (const body of [{ active: false }, { role: 'sales' }]) {
+      const res = await api('PATCH', `/admin/users/${boss.id}`, admin, body);
+      expect(res.status).toBe(409);
+    }
+  });
+
+  test('two admins locking each other at once leave one active', async () => {
+    const tenant = await ownerPool.query<{ id: string }>(
+      `INSERT INTO tenants (slug, name) VALUES ('race', 'Race') RETURNING id`,
+    );
+    const raceId = tenant.rows[0]!.id;
+    const a = await createStaff('a@race.local', 'admin', raceId);
+    const b = await createStaff('b@race.local', 'admin', raceId);
+    const set = (userId: string, active: boolean) =>
+      updateStaffUser(tenantDb, {
+        tenantId: raceId,
+        userId,
+        active,
+        actor: 'test',
+      });
+
+    for (let round = 0; round < 20; round++) {
+      const results = await Promise.allSettled([
+        set(a.id, false),
+        set(b.id, false),
+      ]);
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      await set(a.id, true);
+      await set(b.id, true);
+    }
   });
 });
