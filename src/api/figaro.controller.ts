@@ -110,6 +110,7 @@ const CsvImportSchema = z.object({
 });
 
 const SettingsSchema = z.object({
+  ai_enabled: z.boolean().optional(),
   debounce_seconds: z.number().int().min(0).max(60).optional(),
   auto_accept_threshold: z.number().min(0.5).max(1).optional(),
   ask_threshold: z.number().min(0.1).max(0.95).optional(),

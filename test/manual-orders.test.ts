@@ -21,6 +21,7 @@ import {
   bootstrapPgBossOwner,
   createAppBoss,
 } from '../src/conversation/queue.js';
+import { processConversationTurn } from '../src/conversation/worker.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
@@ -329,5 +330,78 @@ describe('Manual Orders: POST /orders without chat conversation', () => {
         [tenantId, customerId, `bad-chat-${randomUUID()}`],
       ),
     ).rejects.toThrow(/orders_chat_requires_conversation_chk|check/i);
+  });
+
+  test('3. Admin disabling ai_enabled skips LLM on inbound chat while manual orders still work', async () => {
+    await createUser(tenantDb, {
+      tenantId,
+      email: 'admin@minhan.local',
+      password: 'AdminPassword#123',
+      role: 'admin',
+    });
+    const adminLogin = (await (
+      await fetch(`${baseUrl}/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          tenantSlug: 'minh-an',
+          email: 'admin@minhan.local',
+          password: 'AdminPassword#123',
+        }),
+      })
+    ).json()) as { token: string };
+
+    const settingsRes = await fetch(`${baseUrl}/admin/settings`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${adminLogin.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ ai_enabled: false }),
+    });
+    expect(settingsRes.status).toBe(200);
+
+    const convId = await tenantDb.withTenant(tenantId, async (trx) => {
+      const conv = await trx
+        .insertInto('conversations')
+        .values({
+          tenant_id: tenantId,
+          customer_id: customerId,
+          state: 'receiving',
+          bot_paused: false,
+          last_processed_seq: 0,
+        })
+        .returning(['id'])
+        .executeTakeFirstOrThrow();
+      await trx
+        .insertInto('messages')
+        .values({
+          tenant_id: tenantId,
+          conversation_id: conv.id,
+          channel: 'web',
+          channel_message_id: `ai-off-${randomUUID()}`,
+          direction: 'inbound',
+          text: 'cho 5 bich tc den',
+        })
+        .execute();
+      return conv.id;
+    });
+
+    let llmCalls = 0;
+    const turn = await processConversationTurn(
+      tenantDb,
+      {
+        model: 'fake',
+        async callStructured() {
+          llmCalls += 1;
+          throw new Error('must not call LLM');
+        },
+      },
+      { tenantId, conversationId: convId },
+    );
+
+    expect(turn.status).toBe('skipped');
+    expect(turn.reason).toBe('ai_disabled');
+    expect(llmCalls).toBe(0);
   });
 });
