@@ -232,7 +232,7 @@ export async function processConversationTurn(
           }));
         openOrderLines.push({
           lineNo: l.line_no,
-          rawText: l.raw_text,
+          rawText: l.raw_text ?? '',
           productQuery: l.product_query,
           status: l.match_status,
           productId: l.product_id,

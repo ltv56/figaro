@@ -32,7 +32,7 @@ export interface SalesEditLineInput {
 
 export interface SalesEditLineResult {
   orderId: string;
-  status: 'awaiting_customer';
+  status: 'awaiting_customer' | 'awaiting_review';
   version: number;
   totalVnd: number;
   aliasLearned: boolean;
@@ -149,23 +149,30 @@ export async function salesEditOrderLine(
       0,
     );
 
-    // Every sales edit sends the order back to awaiting_customer and increments version (hard-parts Section 5)
+    // Chat orders return to awaiting_customer for customer re-confirm; manual orders stay in awaiting_review
+    const nextStatus: 'awaiting_customer' | 'awaiting_review' =
+      order.conversation_id ? 'awaiting_customer' : 'awaiting_review';
     const updated = await transitionOrderStatus(trx, {
       orderId: order.id,
       from: fromStatus,
-      to: 'awaiting_customer',
+      to: nextStatus,
       expectedVersion: input.expectedVersion,
       totalVnd,
     });
 
     // Learn customer-scoped alias from extracted product_query (falling back to raw_text if absent)
     let aliasLearned = false;
-    if (existingLine.old_product_id !== input.productId) {
+    const aliasPhrase = existingLine.product_query ?? existingLine.raw_text;
+    if (
+      order.conversation_id &&
+      existingLine.old_product_id !== input.productId &&
+      aliasPhrase
+    ) {
       aliasLearned = await recordCustomerAlias(trx, {
         tenantId: input.tenantId,
         customerId: order.customer_id,
         productId: input.productId,
-        rawPhrase: existingLine.product_query ?? existingLine.raw_text,
+        rawPhrase: aliasPhrase,
       });
     }
 
@@ -197,21 +204,23 @@ export async function salesEditOrderLine(
       })
       .execute();
 
-    await trx
-      .insertInto('messages')
-      .values({
-        tenant_id: input.tenantId,
-        conversation_id: order.conversation_id,
-        channel: 'system',
-        channel_message_id: `sales-edit:${order.id}:v${updated.version}:${randomUUID()}`,
-        direction: 'outbound',
-        text: `Nhân viên sale vừa cập nhật đơn sang bản v${updated.version} (${unit.product_name} x ${input.qty} ${unit.unit_name}, tổng ${totalVnd.toLocaleString('vi-VN')} đ). Anh/chị vui lòng bấm Xác nhận lại bản mới nhé.`,
-      })
-      .execute();
+    if (order.conversation_id) {
+      await trx
+        .insertInto('messages')
+        .values({
+          tenant_id: input.tenantId,
+          conversation_id: order.conversation_id,
+          channel: 'system',
+          channel_message_id: `sales-edit:${order.id}:v${updated.version}:${randomUUID()}`,
+          direction: 'outbound',
+          text: `Nhân viên sale vừa cập nhật đơn sang bản v${updated.version} (${unit.product_name} x ${input.qty} ${unit.unit_name}, tổng ${totalVnd.toLocaleString('vi-VN')} đ). Anh/chị vui lòng bấm Xác nhận lại bản mới nhé.`,
+        })
+        .execute();
+    }
 
     return {
       orderId: updated.id,
-      status: 'awaiting_customer',
+      status: nextStatus,
       version: updated.version,
       totalVnd,
       aliasLearned,
@@ -250,7 +259,7 @@ export async function salesRejectOrder(
       })
       .execute();
 
-    if (input.boss) {
+    if (input.boss && updated.conversation_id) {
       await input.boss.send(
         NOTIFY_CUSTOMER_QUEUE,
         {

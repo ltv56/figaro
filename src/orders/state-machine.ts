@@ -46,7 +46,13 @@ export const ALLOWED_ORDER_TRANSITIONS: Record<
     'awaiting_review',
     'cancelled',
   ],
-  awaiting_review: ['awaiting_customer', 'confirmed', 'rejected', 'cancelled'],
+  awaiting_review: [
+    'awaiting_customer',
+    'awaiting_review',
+    'confirmed',
+    'rejected',
+    'cancelled',
+  ],
   confirmed: ['cancelled'],
   rejected: [],
   cancelled: [],
@@ -71,7 +77,7 @@ export async function transitionOrderStatus(
   },
 ): Promise<{
   id: string;
-  conversation_id: string;
+  conversation_id: string | null;
   status: string;
   version: number;
   total_vnd: number;
@@ -131,8 +137,9 @@ export async function transitionOrderStatus(
 
 export async function advanceConversationLastProcessedSeq(
   trx: Transaction<Database>,
-  conversationId: string,
+  conversationId: string | null,
 ): Promise<void> {
+  if (!conversationId) return;
   await sql`
     UPDATE conversations
     SET last_processed_seq = GREATEST(

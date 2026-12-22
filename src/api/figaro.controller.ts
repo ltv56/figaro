@@ -28,6 +28,7 @@ import {
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
+import { createManualOrder } from '../orders/manual-order.js';
 import {
   salesEditOrderLine,
   salesRejectOrder,
@@ -73,6 +74,20 @@ const PostMessageSchema = z.object({
 
 const CustomerConfirmSchema = z.object({
   version: z.number().int().positive(),
+});
+
+const CreateManualOrderSchema = z.object({
+  customerId: z.string().uuid(),
+  lines: z
+    .array(
+      z.object({
+        productId: z.string().uuid(),
+        productUnitId: z.string().uuid(),
+        qty: z.number().int().positive(),
+      }),
+    )
+    .min(1)
+    .max(200),
 });
 
 const EditLineSchema = z.object({
@@ -571,6 +586,28 @@ export class FigaroController {
     });
   }
 
+  @Post('orders')
+  @HttpCode(201)
+  async createOrder(
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const parsed = CreateManualOrderSchema.parse(body);
+    return createManualOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      customerId: parsed.customerId,
+      lines: parsed.lines,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+      createdByUserId: claims.userId,
+    });
+  }
+
   @Get('review-queue')
   async reviewQueue(
     @Headers('authorization') authHeader: string | undefined,
@@ -584,6 +621,7 @@ export class FigaroController {
         .select([
           'orders.id',
           'orders.conversation_id',
+          'orders.source',
           'orders.status',
           'orders.total_vnd',
           'orders.version',
@@ -603,19 +641,28 @@ export class FigaroController {
       const orders = await query.limit(50).execute();
       if (orders.length === 0) return { orders: [] };
 
-      const convIds = [...new Set(orders.map((o) => o.conversation_id))];
-      const unseenRows = await sql<{
-        conversation_id: string;
-        unseen_count: number;
-      }>`
-        SELECT m.conversation_id, COUNT(*)::bigint AS unseen_count
-        FROM messages m
-        JOIN conversations c ON c.id = m.conversation_id
-        WHERE m.conversation_id = ANY(${convIds}::uuid[])
-          AND m.direction = 'inbound'
-          AND m.seq > c.last_processed_seq
-        GROUP BY m.conversation_id
-      `.execute(trx);
+      const convIds = [
+        ...new Set(
+          orders
+            .map((o) => o.conversation_id)
+            .filter((id): id is string => id !== null),
+        ),
+      ];
+      const unseenRows =
+        convIds.length > 0
+          ? await sql<{
+              conversation_id: string;
+              unseen_count: number;
+            }>`
+              SELECT m.conversation_id, COUNT(*)::bigint AS unseen_count
+              FROM messages m
+              JOIN conversations c ON c.id = m.conversation_id
+              WHERE m.conversation_id = ANY(${convIds}::uuid[])
+                AND m.direction = 'inbound'
+                AND m.seq > c.last_processed_seq
+              GROUP BY m.conversation_id
+            `.execute(trx)
+          : { rows: [] };
       const unseenByConv = new Map(
         unseenRows.rows.map((r) => [r.conversation_id, r.unseen_count]),
       );
@@ -660,8 +707,9 @@ export class FigaroController {
       return {
         orders: orders.map((o) => ({
           ...o,
-          unseen_customer_messages_count:
-            unseenByConv.get(o.conversation_id) ?? 0,
+          unseen_customer_messages_count: o.conversation_id
+            ? (unseenByConv.get(o.conversation_id) ?? 0)
+            : 0,
           lines: linesByOrder.get(o.id) ?? [],
         })),
       };
