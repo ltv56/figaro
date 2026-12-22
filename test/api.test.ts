@@ -709,4 +709,125 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
       }
     }
   });
+
+  test('console API: GET /products, GET /audit, sku on conversation order lines, and demo customerTokens', async () => {
+    // 1. Customer role is forbidden on GET /products and GET /audit
+    const custProd = await fetch(`${baseUrl}/products`, {
+      headers: { authorization: `Bearer ${customerToken}` },
+    });
+    expect(custProd.status).toBe(403);
+
+    const custAudit = await fetch(`${baseUrl}/audit`, {
+      headers: { authorization: `Bearer ${customerToken}` },
+    });
+    expect(custAudit.status).toBe(403);
+
+    // 2. Sales can list active products with units and current tier prices
+    const prodRes = await fetch(`${baseUrl}/products`, {
+      headers: { authorization: `Bearer ${salesToken}` },
+    });
+    expect(prodRes.status).toBe(200);
+    const prodBody = (await prodRes.json()) as {
+      products: Array<{
+        id: string;
+        sku: string;
+        name: string;
+        units: Array<{
+          id: string;
+          unitName: string;
+          baseQty: number;
+          isDefault: boolean;
+          pricesByTier: Record<string, number>;
+        }>;
+      }>;
+    };
+    expect(prodBody.products.length).toBeGreaterThanOrEqual(10);
+    const tcDen = prodBody.products.find((p) => p.sku.length > 0);
+    expect(tcDen).toBeDefined();
+    expect(tcDen?.units.length).toBeGreaterThan(0);
+    expect(
+      Object.keys(tcDen?.units[0]?.pricesByTier ?? {}).length,
+    ).toBeGreaterThan(0);
+
+    // 3. Seed one live message + draft order so audit, conversations, and line sku are always populated
+    const prevDemo = process.env['DEMO_MODE'];
+    process.env['DEMO_MODE'] = 'true';
+    try {
+      const msgRes = await fetch(`${baseUrl}/conversations/new/messages`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${customerToken}`,
+        },
+        body: JSON.stringify({
+          text: '5 bich tc den',
+          processImmediately: true,
+        }),
+      });
+      expect(msgRes.status).toBe(201);
+      const created = (await msgRes.json()) as { conversationId: string };
+
+      // 4. Sales can read tenant-wide audit feed
+      const auditRes = await fetch(`${baseUrl}/audit`, {
+        headers: { authorization: `Bearer ${salesToken}` },
+      });
+      expect(auditRes.status).toBe(200);
+      const auditBody = (await auditRes.json()) as {
+        events: Array<{
+          id: string;
+          order_id: string | null;
+          customer_name: string | null;
+          actor: string;
+          type: string;
+          payload: Record<string, unknown>;
+          created_at: string;
+        }>;
+      };
+      expect(auditBody.events.length).toBeGreaterThan(0);
+
+      // 5. Demo bootstrap exposes per-customer tokens and lastMessage, and conversation messages expose line sku
+      const bootRes = await fetch(`${baseUrl}/demo/bootstrap?slug=minh-an`);
+      expect(bootRes.status).toBe(200);
+      const boot = (await bootRes.json()) as {
+        customers: Array<{ id: string }>;
+        conversations: Array<{
+          id: string;
+          last_processed_seq: number;
+          lastMessage: {
+            text: string;
+            created_at: string;
+            direction: string;
+          } | null;
+        }>;
+        tokens: {
+          customer: string | null;
+          customerByCustomerId: Record<string, string>;
+        };
+      };
+      expect(Object.keys(boot.tokens.customerByCustomerId)).toHaveLength(
+        boot.customers.length,
+      );
+      const convEntry = boot.conversations.find(
+        (c) => c.id === created.conversationId,
+      );
+      expect(convEntry?.lastMessage?.text).toBeTruthy();
+
+      const convRes = await fetch(
+        `${baseUrl}/conversations/${created.conversationId}/messages`,
+        {
+          headers: { authorization: `Bearer ${salesToken}` },
+        },
+      );
+      expect(convRes.status).toBe(200);
+      const convBody = (await convRes.json()) as {
+        latestOrder: { lines: Array<{ sku?: string | null }> } | null;
+      };
+      expect(convBody.latestOrder?.lines.length).toBeGreaterThan(0);
+      expect(typeof convBody.latestOrder?.lines[0]?.sku).toBe('string');
+      expect(convBody.latestOrder?.lines[0]?.sku?.length).toBeGreaterThan(0);
+    } finally {
+      if (prevDemo === undefined) delete process.env['DEMO_MODE'];
+      else process.env['DEMO_MODE'] = prevDemo;
+    }
+  });
 });
