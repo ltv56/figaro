@@ -166,6 +166,7 @@ export async function runPipelineEval(options: {
   seed?: string;
   extraCasesJsonlPaths?: string[];
   casesOverride?: EvalCase[];
+  concurrency?: number;
 }): Promise<PipelineEvalMetrics> {
   const csvText = await readFile(options.catalogCsvPath, 'utf8');
   const cases =
@@ -223,7 +224,10 @@ export async function runPipelineEval(options: {
     const url = new URL(container.getConnectionUri());
     url.username = 'figaro_app';
     url.password = appPassword;
-    const tenantDb = createTenantDb(createAppPool(url.toString(), { max: 4 }));
+    const workerCount = Math.max(1, options.concurrency ?? 4);
+    const tenantDb = createTenantDb(
+      createAppPool(url.toString(), { max: Math.max(8, workerCount * 2) }),
+    );
 
     try {
       const imported = await tenantDb.withTenant(tenantId, (trx) =>
@@ -313,7 +317,8 @@ export async function runPipelineEval(options: {
         return b;
       };
 
-      for (const c of cases) {
+      let nextIdx = 0;
+      const runCase = async (c: EvalCase): Promise<void> => {
         const started = Date.now();
         const turns = c.turns && c.turns.length > 0 ? c.turns : [c.messages];
         let res: PipelineResult | undefined;
@@ -350,7 +355,7 @@ export async function runPipelineEval(options: {
         } catch (err) {
           if (err instanceof TransientLlmError) {
             unmeasuredCases += 1;
-            continue;
+            return;
           }
           throw err;
         }
@@ -359,7 +364,7 @@ export async function runPipelineEval(options: {
 
         if (providerFailed || !res) {
           unmeasuredCases += 1;
-          continue;
+          return;
         }
         measuredCases += 1;
 
@@ -406,7 +411,7 @@ export async function runPipelineEval(options: {
           ) {
             nonOrderCorrect += 1;
           }
-          continue;
+          return;
         }
 
         totalExpectedLines += c.expected.lines.length;
@@ -537,7 +542,20 @@ export async function runPipelineEval(options: {
             });
           }
         }
-      }
+      };
+
+      await Promise.all(
+        Array.from(
+          { length: Math.min(workerCount, cases.length) },
+          async () => {
+            while (nextIdx < cases.length) {
+              const idx = nextIdx;
+              nextIdx += 1;
+              await runCase(cases[idx]!);
+            }
+          },
+        ),
+      );
 
       const llmStats = await tenantDb.withTenant(tenantId, (trx) =>
         trx

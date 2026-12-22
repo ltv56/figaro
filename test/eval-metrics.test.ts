@@ -131,6 +131,31 @@ describe('Eval metrics, stratified sampling, and Clopper-Pearson bounds', () => 
         ],
       ),
     ).toBe(false);
+
+    // Mixed clear + ambiguous order: line 1 auto_accepts TC-DEN-1KG, line 2 asks on "siro"
+    expect(
+      askedOnRightItem(
+        [
+          { sku: 'TC-DEN-1KG', query: 'tc den', qty: 5, unit: 'bịch' },
+          { sku: null, query: 'siro', qty: null, unit: null },
+        ],
+        [
+          {
+            sku: 'TC-DEN-1KG',
+            qty: 5,
+            unitName: 'bịch',
+            decision: 'auto_accept',
+          },
+          {
+            sku: null,
+            qty: null,
+            unitName: null,
+            decision: 'ask_choices',
+            candidateSkus: ['SR-DAO-2.5KG', 'SR-VIET-QUAT-750ML'],
+          },
+        ],
+      ),
+    ).toBe(true);
   });
 
   test('buildSimulatedClarification synthesizes deterministic reply from expected SKU and catalog default unit', () => {

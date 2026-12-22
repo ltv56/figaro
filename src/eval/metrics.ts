@@ -230,12 +230,16 @@ export function askedOnRightItem(
   const askedLines = actualLines.filter((l) => l.decision !== 'auto_accept');
   if (askedLines.length === 0) return false;
 
+  if (expectedLines.some((l) => l.sku === null)) {
+    // Order contains an ambiguous/unknown line (expected sku === null): asking with any non-auto_accept line is expected
+    return true;
+  }
+
   const expectedKnownSkus = expectedLines
     .map((l) => l.sku)
     .filter((s): s is string => s !== null);
 
   if (expectedKnownSkus.length === 0) {
-    // Purely ambiguous/unknown product (expected sku === null): asking with any non-auto_accept line is correct
     return true;
   }
 
