@@ -195,11 +195,13 @@ export class FigaroController {
   ): Promise<AuthClaims> {
     const claims = extractAuthClaims(authHeader, allowedRoles, this.secret());
     if (claims.userId) {
-      await assertActiveStaffUser(this.rt().tenantDb, {
+      // The role may have changed since login, so the one in the token is not trusted
+      const role = await assertActiveStaffUser(this.rt().tenantDb, {
         tenantId: claims.tenantId,
         userId: claims.userId,
         allowedRoles,
       });
+      return { ...claims, role };
     }
     return claims;
   }

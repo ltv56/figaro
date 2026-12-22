@@ -459,4 +459,66 @@ describe('Customer Ledger & Invariants 10-11: delivery debits, idempotent paymen
       reason: 'khách VIP cam kết thanh toán cuối tuần',
     });
   });
+
+  test('5. An admin demoted to sales loses the credit override before the token expires', async () => {
+    const admin = await createUser(tenantDb, {
+      tenantId,
+      email: 'demoted@minhan.local',
+      password: 'AdminPassword#123',
+      role: 'admin',
+    });
+    const login = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        tenantSlug: 'minh-an',
+        email: 'demoted@minhan.local',
+        password: 'AdminPassword#123',
+      }),
+    });
+    const { token } = (await login.json()) as { token: string };
+
+    const customer = await ownerDb
+      .insertInto('customers')
+      .values({
+        tenant_id: tenantId,
+        name: 'Quán Hết Hạn Mức',
+        phone: `098${randomUUID().slice(0, 7)}`,
+        tier: customerTier,
+        channel_user_id: null,
+        credit_limit_vnd: 1,
+      })
+      .returning(['id'])
+      .executeTakeFirstOrThrow();
+    const order = await createManualOrder(tenantDb, {
+      tenantId,
+      customerId: customer.id,
+      lines: [{ productId, productUnitId: unitId, qty: 1 }],
+      idempotencyKey: `demoted-${randomUUID()}`,
+      actor: 'sales:1',
+    });
+
+    await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .updateTable('users')
+        .set({ role: 'sales' })
+        .where('id', '=', admin.id)
+        .execute(),
+    );
+
+    const res = await fetch(`${baseUrl}/orders/${order.orderId}/approve`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'idempotency-key': `demoted-app-${randomUUID()}`,
+        'if-match': '1',
+      },
+      body: JSON.stringify({
+        overrideCreditLimit: true,
+        overrideReason: 'khách quen',
+      }),
+    });
+    expect(res.status).toBe(403);
+  });
 });
