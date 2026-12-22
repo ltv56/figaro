@@ -35,6 +35,7 @@ export interface CustomersTable {
   tier: string;
   channel_user_id: string | null;
   assigned_to: ColumnType<string | null, string | null | undefined>;
+  credit_limit_vnd: ColumnType<number | null, number | null | undefined>;
   created_at: Timestamp;
 }
 
@@ -223,6 +224,19 @@ export interface StockMovementsTable {
   created_at: Timestamp;
 }
 
+export interface CustomerLedgerTable {
+  id: Generated<string>;
+  tenant_id: string;
+  customer_id: string;
+  amount_vnd: number;
+  type: string;
+  order_id: string | null;
+  idempotency_key: string;
+  note: string | null;
+  actor: string;
+  created_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -243,4 +257,5 @@ export interface Database {
   tenant_webhook_secrets: TenantWebhookSecretsTable;
   users: UsersTable;
   stock_movements: StockMovementsTable;
+  customer_ledger: CustomerLedgerTable;
 }

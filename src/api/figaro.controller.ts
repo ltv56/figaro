@@ -29,6 +29,7 @@ import {
   recordStockAdjustment,
   recordStockReceipt,
 } from '../inventory/stock-ledger.js';
+import { getCustomerLedger } from '../ledger/customer-ledger.js';
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
@@ -964,6 +965,22 @@ export class FigaroController {
         .execute(),
     );
     return { events };
+  }
+
+  @Get('customers/:id/ledger')
+  async customerLedger(
+    @Param('id') customerId: string,
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, [
+      'accountant',
+      'sales',
+      'admin',
+    ]);
+    return getCustomerLedger(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      customerId,
+    });
   }
 
   @Post('stock/receipts')

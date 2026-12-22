@@ -1,0 +1,235 @@
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import type { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import {
+  PostgreSqlContainer,
+  type StartedPostgreSqlContainer,
+} from '@testcontainers/postgresql';
+import { Kysely, PostgresDialect } from 'kysely';
+import type pg from 'pg';
+import type { PgBoss } from 'pg-boss';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import type { LlmProvider } from '../src/agent/llm-provider.js';
+import {
+  FIGARO_RUNTIME,
+  ManagedFigaroRuntime,
+} from '../src/api/runtime.service.js';
+import { AppModule } from '../src/app.module.js';
+import { createUser } from '../src/auth/users.js';
+import {
+  bootstrapPgBossOwner,
+  createAppBoss,
+} from '../src/conversation/queue.js';
+import { runMigrations } from '../src/db/migrate.js';
+import { createAppPool, createOwnerPool } from '../src/db/pool.js';
+import { seedTenantA } from '../src/db/seed.js';
+import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
+import type { Database } from '../src/db/types.js';
+import { getCustomerLedger } from '../src/ledger/customer-ledger.js';
+import { approveOrder } from '../src/orders/approve.js';
+import { deliverOrder, shipOrder } from '../src/orders/fulfillment.js';
+import { createManualOrder } from '../src/orders/manual-order.js';
+
+describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledger', () => {
+  let container: StartedPostgreSqlContainer;
+  let ownerPool: pg.Pool;
+  let appPool: pg.Pool;
+  let ownerDb: Kysely<Database>;
+  let tenantDb: TenantDb;
+  let appBoss: PgBoss;
+  let app: INestApplication;
+  let baseUrl: string;
+  let tenantId: string;
+  let customerId: string;
+  let productId: string;
+  let unitId: string;
+  let unitPrice: number;
+  let salesToken: string;
+  let warehouseToken: string;
+  const jwtSecret = 'test-secret-credit-ledger-32-chars-min!!';
+
+  beforeAll(async () => {
+    container = await new PostgreSqlContainer('postgres:16-alpine').start();
+    const appPassword = `app_${randomUUID().replaceAll('-', '')}`;
+    ownerPool = createOwnerPool(container.getConnectionUri(), { max: 8 });
+    await runMigrations(ownerPool, { appPassword });
+    await bootstrapPgBossOwner(container.getConnectionUri(), ownerPool);
+    ownerDb = new Kysely<Database>({
+      dialect: new PostgresDialect({ pool: ownerPool }),
+    });
+
+    const url = new URL(container.getConnectionUri());
+    url.username = 'figaro_app';
+    url.password = appPassword;
+    const appUri = url.toString();
+    appPool = createAppPool(appUri, { max: 20 });
+    tenantDb = createTenantDb(appPool);
+    appBoss = await createAppBoss(appUri);
+
+    const seeded = await seedTenantA(ownerPool);
+    tenantId = seeded.tenantId;
+
+    const customer = await ownerDb
+      .selectFrom('customers')
+      .select(['id', 'tier'])
+      .where('tenant_id', '=', tenantId)
+      .limit(1)
+      .executeTakeFirstOrThrow();
+    customerId = customer.id;
+
+    const unit = await ownerDb
+      .selectFrom('product_units')
+      .innerJoin('products', 'products.id', 'product_units.product_id')
+      .innerJoin('price_list', 'price_list.product_unit_id', 'product_units.id')
+      .select([
+        'products.id as product_id',
+        'product_units.id as unit_id',
+        'price_list.price_vnd',
+      ])
+      .where('product_units.tenant_id', '=', tenantId)
+      .where('product_units.is_default', '=', true)
+      .where('price_list.tier', '=', customer.tier)
+      .limit(1)
+      .executeTakeFirstOrThrow();
+    productId = unit.product_id;
+    unitId = unit.unit_id;
+    unitPrice = Number(unit.price_vnd);
+
+    const dummyProvider: LlmProvider = {
+      model: 'fake',
+      async callStructured() {
+        throw new Error('unused');
+      },
+    };
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [AppModule],
+    })
+      .overrideProvider(ManagedFigaroRuntime)
+      .useValue({})
+      .overrideProvider(FIGARO_RUNTIME)
+      .useValue({
+        appPool,
+        tenantDb,
+        boss: appBoss,
+        provider: dummyProvider,
+        jwtSecret,
+      })
+      .compile();
+
+    app = moduleRef.createNestApplication({ rawBody: true });
+    await app.init();
+    await app.listen(0, '127.0.0.1');
+    const addr = app.getHttpServer().address() as { port: number };
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    for (const [email, password, role] of [
+      ['sales@minhan.local', 'SalesPassword#1', 'sales'],
+      ['wh@minhan.local', 'WarehousePass#1', 'warehouse'],
+    ] as const) {
+      await createUser(tenantDb, { tenantId, email, password, role });
+    }
+
+    const login = async (email: string, password: string) =>
+      (
+        (await (
+          await fetch(`${baseUrl}/auth/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ tenantSlug: 'minh-an', email, password }),
+          })
+        ).json()) as { token: string }
+      ).token;
+
+    salesToken = await login('sales@minhan.local', 'SalesPassword#1');
+    warehouseToken = await login('wh@minhan.local', 'WarehousePass#1');
+  }, 120_000);
+
+  afterAll(async () => {
+    await app?.close();
+    await appBoss?.stop({ graceful: false });
+    await appPool?.end();
+    await ownerDb?.destroy();
+    await container?.stop();
+  });
+
+  test('1. Delivering an order records a delivery debit; the warehouse cannot read it', async () => {
+    expect(typeof getCustomerLedger).toBe('function');
+
+    const created = await createManualOrder(tenantDb, {
+      tenantId,
+      customerId,
+      lines: [{ productId, productUnitId: unitId, qty: 4 }],
+      idempotencyKey: `ord-led-${randomUUID()}`,
+      actor: 'sales:1',
+    });
+    const approved = await approveOrder(tenantDb, {
+      tenantId,
+      orderId: created.orderId,
+      expectedVersion: created.version,
+      idempotencyKey: `app-led-${randomUUID()}`,
+      actor: 'sales:1',
+    });
+    const shipped = await shipOrder(tenantDb, {
+      tenantId,
+      orderId: approved.orderId,
+      expectedVersion: approved.version,
+      idempotencyKey: `ship-led-${randomUUID()}`,
+      actor: 'wh:1',
+    });
+    await deliverOrder(tenantDb, {
+      tenantId,
+      orderId: shipped.orderId,
+      expectedVersion: shipped.version,
+      idempotencyKey: `del-led-${randomUUID()}`,
+      actor: 'wh:1',
+    });
+
+    // Warehouse cannot view ledger (403)
+    const whRes = await fetch(`${baseUrl}/customers/${customerId}/ledger`, {
+      headers: { authorization: `Bearer ${warehouseToken}` },
+    });
+    expect(whRes.status).toBe(403);
+
+    // Sales can view ledger (200)
+    const salesLedger = await fetch(
+      `${baseUrl}/customers/${customerId}/ledger`,
+      { headers: { authorization: `Bearer ${salesToken}` } },
+    );
+    expect(salesLedger.status).toBe(200);
+    const ledgerBody = (await salesLedger.json()) as {
+      balanceVnd: number;
+      entries: Array<{
+        type: string;
+        amountVnd: number;
+        orderId: string | null;
+      }>;
+    };
+    expect(ledgerBody.balanceVnd).toBe(unitPrice * 4);
+    expect(ledgerBody.entries).toHaveLength(1);
+    expect(ledgerBody.entries[0]?.type).toBe('delivery');
+    expect(ledgerBody.entries[0]?.orderId).toBe(created.orderId);
+  });
+
+  test('2. Invariant 11: customer_ledger is append-only (figaro_app cannot UPDATE or DELETE)', async () => {
+    const ledger = await getCustomerLedger(tenantDb, { tenantId, customerId });
+    const entryId = ledger.entries[0]!.id;
+
+    await expect(
+      tenantDb.withTenant(tenantId, (trx) =>
+        trx
+          .updateTable('customer_ledger')
+          .set({ amount_vnd: 1 })
+          .where('id', '=', entryId)
+          .execute(),
+      ),
+    ).rejects.toMatchObject({ code: '42501' });
+
+    await expect(
+      tenantDb.withTenant(tenantId, (trx) =>
+        trx.deleteFrom('customer_ledger').where('id', '=', entryId).execute(),
+      ),
+    ).rejects.toMatchObject({ code: '42501' });
+  });
+});
