@@ -136,8 +136,11 @@ const StockAdjustmentSchema = z.object({
   reason: z.string().trim().min(1).max(500),
 });
 
+// Ledger rows cannot be removed, so one absurd amount would break the balance for good
+const MAX_PAYMENT_VND = 1_000_000_000_000;
+
 const CustomerPaymentSchema = z.object({
-  amountVnd: z.number().int().positive(),
+  amountVnd: z.number().int().positive().max(MAX_PAYMENT_VND),
   note: z.string().trim().max(500).optional(),
 });
 

@@ -521,4 +521,17 @@ describe('Customer Ledger & Invariants 10-11: delivery debits, idempotent paymen
     });
     expect(res.status).toBe(403);
   });
+
+  test('6. A payment too large to sum safely is rejected', async () => {
+    const res = await fetch(`${baseUrl}/customers/${customerId}/payments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${accountantToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `huge-${randomUUID()}`,
+      },
+      body: JSON.stringify({ amountVnd: Number.MAX_SAFE_INTEGER }),
+    });
+    expect(res.status).toBe(400);
+  });
 });

@@ -323,4 +323,29 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
     );
     expect(res.rows).toEqual([{ on_hand: 507, ledger: 507 }]);
   });
+
+  test('3. A quantity outside the integer range returns 400', async () => {
+    const res = await fetch(`${baseUrl}/stock/receipts`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `huge-${randomUUID()}`,
+      },
+      body: JSON.stringify({ productId, qty: 3_000_000_000 }),
+    });
+    expect(res.status).toBe(400);
+
+    // In range alone, but on_hand would overflow
+    const overflow = await fetch(`${baseUrl}/stock/receipts`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `overflow-${randomUUID()}`,
+      },
+      body: JSON.stringify({ productId, qty: 2_147_483_647 }),
+    });
+    expect(overflow.status).toBe(400);
+  });
 });
