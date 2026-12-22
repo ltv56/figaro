@@ -18,7 +18,13 @@ import {
 } from '@nestjs/common';
 import { sql } from 'kysely';
 import { z } from 'zod';
-import { assertActiveStaffUser, authenticateUser } from '../auth/users.js';
+import {
+  assertActiveStaffUser,
+  authenticateUser,
+  createUser,
+  listStaffUsers,
+  updateStaffUser,
+} from '../auth/users.js';
 import { ingestInboundMessage } from '../conversation/ingest.js';
 import {
   customerConfirmOrder,
@@ -43,6 +49,7 @@ import {
   salesEditOrderLine,
   salesRejectOrder,
 } from '../orders/sales-actions.js';
+import { listCustomers, setCreditLimit } from '../tenants/customers.js';
 import { importCatalogCsv } from '../tenants/catalog-import.js';
 import {
   AuthError,
@@ -64,6 +71,29 @@ const LoginSchema = z.object({
   tenantSlug: z.string().trim().min(1).max(100),
   email: z.string().trim().email().max(254),
   password: z.string().min(1).max(256),
+});
+
+const StaffRoleSchema = z.enum(['sales', 'warehouse', 'accountant', 'admin']);
+
+const CreateStaffSchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(8).max(256),
+  role: StaffRoleSchema,
+});
+
+const UpdateStaffSchema = z
+  .object({
+    role: StaffRoleSchema.optional(),
+    active: z.boolean().optional(),
+  })
+  .refine(
+    (v) => v.role !== undefined || v.active !== undefined,
+    'role or active is required',
+  );
+
+const PageSchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  offset: z.coerce.number().int().min(0).default(0),
 });
 
 const WebhookChatSchema = z.object({
@@ -142,6 +172,10 @@ const MAX_PAYMENT_VND = 1_000_000_000_000;
 const CustomerPaymentSchema = z.object({
   amountVnd: z.number().int().positive().max(MAX_PAYMENT_VND),
   note: z.string().trim().max(500).optional(),
+});
+
+const CreditLimitSchema = z.object({
+  creditLimitVnd: z.number().int().min(0).max(MAX_PAYMENT_VND).nullable(),
 });
 
 const CsvImportSchema = z.object({
@@ -991,6 +1025,21 @@ export class FigaroController {
     return { events };
   }
 
+  @Get('customers')
+  async customers(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['accountant', 'admin']);
+    const page = PageSchema.parse(query);
+    return {
+      customers: await listCustomers(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        ...page,
+      }),
+    };
+  }
+
   @Get('customers/:id/ledger')
   async customerLedger(
     @Param('id') customerId: string,
@@ -1111,6 +1160,72 @@ export class FigaroController {
         });
       }
       return res;
+    });
+  }
+
+  @Post('admin/users')
+  @HttpCode(201)
+  async adminCreateUser(
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    const parsed = CreateStaffSchema.parse(body);
+    const user = await createUser(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      email: parsed.email,
+      password: parsed.password,
+      role: parsed.role,
+      actor: claims.sub,
+    });
+    return {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      active: user.active,
+    };
+  }
+
+  @Get('admin/users')
+  async adminListUsers(
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    return {
+      users: await listStaffUsers(this.rt().tenantDb, claims.tenantId),
+    };
+  }
+
+  @Patch('admin/users/:id')
+  async adminUpdateUser(
+    @Param('id') userId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    const parsed = UpdateStaffSchema.parse(body);
+    return updateStaffUser(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      userId: z.string().uuid().parse(userId),
+      role: parsed.role,
+      active: parsed.active,
+      actor: claims.sub,
+    });
+  }
+
+  @Put('admin/customers/:id/credit-limit')
+  async adminSetCreditLimit(
+    @Param('id') customerId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    const parsed = CreditLimitSchema.parse(body);
+    return setCreditLimit(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      customerId: z.string().uuid().parse(customerId),
+      creditLimitVnd: parsed.creditLimitVnd,
+      actor: claims.sub,
     });
   }
 

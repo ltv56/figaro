@@ -6,6 +6,11 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { ZodError } from 'zod';
+import {
+  LastAdminError,
+  StaffEmailTakenError,
+  StaffUserNotFoundError,
+} from '../auth/users.js';
 import { ConversationNotFoundError } from '../conversation/worker.js';
 import {
   CreditLimitExceededError,
@@ -63,6 +68,18 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     } else if (exception instanceof AuthError) {
       status = exception.statusCode;
       title = status === 401 ? 'Unauthorized' : 'Forbidden';
+      detail = exception.message;
+    } else if (exception instanceof StaffEmailTakenError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Email Already Used';
+      detail = exception.message;
+    } else if (exception instanceof StaffUserNotFoundError) {
+      status = HttpStatus.NOT_FOUND;
+      title = 'Staff Account Not Found';
+      detail = exception.message;
+    } else if (exception instanceof LastAdminError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Last Admin';
       detail = exception.message;
     } else if (exception instanceof IdempotencyKeyMismatchError) {
       status = HttpStatus.UNPROCESSABLE_ENTITY;

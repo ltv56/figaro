@@ -18,6 +18,35 @@ export interface StaffUserSummary {
   active: boolean;
 }
 
+export class StaffEmailTakenError extends Error {
+  constructor(email: string) {
+    super(`A staff account for ${email} already exists`);
+    this.name = 'StaffEmailTakenError';
+  }
+}
+
+export class StaffUserNotFoundError extends Error {
+  constructor(userId: string) {
+    super(`Staff account ${userId} not found`);
+    this.name = 'StaffUserNotFoundError';
+  }
+}
+
+export class LastAdminError extends Error {
+  constructor() {
+    super('At least one active admin account is required');
+    this.name = 'LastAdminError';
+  }
+}
+
+// Postgres 23505: unique violation
+function isUniqueViolation(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as Error & { code?: unknown }).code === '23505'
+  );
+}
+
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
@@ -56,24 +85,40 @@ export async function createUser(
     password: string;
     role: StaffRole;
     active?: boolean;
+    actor?: string;
   },
 ): Promise<StaffUserSummary> {
   const email = normalizeEmail(input.email);
   const passwordHash = await hashPassword(input.password);
 
-  const row = await tenantDb.withTenant(input.tenantId, (trx) =>
-    trx
-      .insertInto('users')
-      .values({
-        tenant_id: input.tenantId,
-        email,
-        password_hash: passwordHash,
-        role: input.role,
-        active: input.active ?? true,
-      })
-      .returning(['id', 'tenant_id', 'email', 'role', 'active'])
-      .executeTakeFirstOrThrow(),
-  );
+  const row = await tenantDb
+    .withTenant(input.tenantId, async (trx) => {
+      const created = await trx
+        .insertInto('users')
+        .values({
+          tenant_id: input.tenantId,
+          email,
+          password_hash: passwordHash,
+          role: input.role,
+          active: input.active ?? true,
+        })
+        .returning(['id', 'tenant_id', 'email', 'role', 'active'])
+        .executeTakeFirstOrThrow();
+      await trx
+        .insertInto('audit_events')
+        .values({
+          tenant_id: input.tenantId,
+          order_id: null,
+          actor: input.actor ?? 'system',
+          type: 'user.created',
+          payload: { userId: created.id, role: created.role },
+        })
+        .execute();
+      return created;
+    })
+    .catch((error: unknown) => {
+      throw isUniqueViolation(error) ? new StaffEmailTakenError(email) : error;
+    });
 
   return {
     id: row.id,
@@ -82,6 +127,82 @@ export async function createUser(
     role: row.role as StaffRole,
     active: row.active,
   };
+}
+
+export async function listStaffUsers(
+  tenantDb: TenantDb,
+  tenantId: string,
+): Promise<Omit<StaffUserSummary, 'tenantId'>[]> {
+  const rows = await tenantDb.withTenant(tenantId, (trx) =>
+    trx
+      .selectFrom('users')
+      .select(['id', 'email', 'role', 'active'])
+      .orderBy('email', 'asc')
+      .execute(),
+  );
+  return rows.map((row) => ({ ...row, role: row.role as StaffRole }));
+}
+
+export async function updateStaffUser(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    userId: string;
+    role?: StaffRole;
+    active?: boolean;
+    actor: string;
+  },
+): Promise<Omit<StaffUserSummary, 'tenantId'>> {
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    // Every change locks the admins first, so two changes cannot both take the last one
+    const admins = await trx
+      .selectFrom('users')
+      .select('id')
+      .where('role', '=', 'admin')
+      .where('active', '=', true)
+      .orderBy('id')
+      .forUpdate()
+      .execute();
+    const before = await trx
+      .selectFrom('users')
+      .select(['id', 'email', 'role', 'active'])
+      .where('id', '=', input.userId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!before) {
+      throw new StaffUserNotFoundError(input.userId);
+    }
+
+    const role = input.role ?? (before.role as StaffRole);
+    const active = input.active ?? before.active;
+    const losesAdmin =
+      admins.some((a) => a.id === before.id) && (role !== 'admin' || !active);
+    if (losesAdmin && admins.length === 1) {
+      throw new LastAdminError();
+    }
+
+    await trx
+      .updateTable('users')
+      .set({ role, active, updated_at: new Date() })
+      .where('id', '=', before.id)
+      .execute();
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: null,
+        actor: input.actor,
+        type: 'user.updated',
+        payload: {
+          userId: before.id,
+          before: { role: before.role, active: before.active },
+          after: { role, active },
+        },
+      })
+      .execute();
+
+    return { id: before.id, email: before.email, role, active };
+  });
 }
 
 export async function authenticateUser(

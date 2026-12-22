@@ -16,6 +16,7 @@
     "web:build": "pnpm --filter figaro-web build",
     "db:migrate": "node dist/db/migrate-cli.js",
     "db:seed": "node dist/db/seed-cli.js",
+    "staff:create": "node dist/auth/staff-cli.js",
     "eval:search": "node dist/eval/search-eval.js",
     "eval:pipeline": "node dist/eval/pipeline-eval.js",
     "eval:experiments": "node dist/eval/experiments.js",

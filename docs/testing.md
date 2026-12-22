@@ -70,7 +70,42 @@ curl -s -X POST "http://127.0.0.1:3000/orders/<ORDER_ID>/cancel" \
   -d '{"reason":"manual test cancel"}' | jq .
 ```
 
-## 3. Warehouse and Credit Flow (curl)
+## 3. Staff Accounts and Credit Limits
+
+The first admin is created from the command line. It reads `APP_DATABASE_URL` from `.env` and the password from
+`STAFF_PASSWORD`, so the password never shows in the process list:
+
+```bash
+read -rs STAFF_PASSWORD && export STAFF_PASSWORD # at least 8 characters
+pnpm staff:create --tenant minh-an --email boss@example.test --role admin
+```
+
+The admin does the rest through the API:
+
+```bash
+API=http://127.0.0.1:3000
+JSON="Content-Type: application/json"
+TOKEN=$(curl -s -X POST "$API/auth/login" -H "$JSON" \
+  -d "{\"tenantSlug\":\"minh-an\",\"email\":\"boss@example.test\",\"password\":\"$STAFF_PASSWORD\"}" | jq -r .token)
+AUTH="Authorization: Bearer $TOKEN"
+
+# Create a warehouse account, then lock it
+STAFF_ID=$(curl -s -X POST "$API/admin/users" -H "$AUTH" -H "$JSON" \
+  -d '{"email":"kho@example.test","password":"change-me-soon","role":"warehouse"}' | jq -r .id)
+curl -s -X PATCH "$API/admin/users/$STAFF_ID" -H "$AUTH" -H "$JSON" -d '{"active":false}' | jq -c .
+curl -s -H "$AUTH" "$API/admin/users" | jq -c '.users[]'
+
+# Error path: the last active admin cannot be locked (409)
+ADMIN_ID=$(curl -s -H "$AUTH" "$API/admin/users" | jq -r '.users[] | select(.email=="boss@example.test") | .id')
+curl -s -X PATCH "$API/admin/users/$ADMIN_ID" -H "$AUTH" -H "$JSON" -d '{"active":false}' | jq -c .
+
+# Set a credit limit; null removes it
+CUSTOMER_ID=$(curl -s -H "$AUTH" "$API/customers?limit=1" | jq -r '.customers[0].id')
+curl -s -X PUT "$API/admin/customers/$CUSTOMER_ID/credit-limit" -H "$AUTH" -H "$JSON" \
+  -d '{"creditLimitVnd":5000000}' | jq -c .
+```
+
+## 4. Warehouse and Credit Flow (curl)
 
 Follows one manual order from entry to payment. The demo `ADMIN_TOKEN` may call every endpoint here; staff accounts get
 their own token from `POST /auth/login`.
@@ -109,7 +144,7 @@ curl -s -X POST "$API/customers/$CUSTOMER_ID/payments" -H "$AUTH" -H "$JSON" -H 
 curl -s -H "$AUTH" "$API/customers/$CUSTOMER_ID/ledger" | jq '{balanceVnd, types: [.entries[].type]}'
 ```
 
-## 4. Running Evaluations
+## 5. Running Evaluations
 
 ```bash
 # Search recall@10 on dev set (no LLM calls)
