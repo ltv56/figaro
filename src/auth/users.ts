@@ -18,6 +18,21 @@ export interface StaffUserSummary {
   active: boolean;
 }
 
+export class StaffEmailTakenError extends Error {
+  constructor(email: string) {
+    super(`A staff account for ${email} already exists`);
+    this.name = 'StaffEmailTakenError';
+  }
+}
+
+// Postgres 23505: unique violation
+function isUniqueViolation(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as Error & { code?: unknown }).code === '23505'
+  );
+}
+
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
@@ -56,24 +71,40 @@ export async function createUser(
     password: string;
     role: StaffRole;
     active?: boolean;
+    actor?: string;
   },
 ): Promise<StaffUserSummary> {
   const email = normalizeEmail(input.email);
   const passwordHash = await hashPassword(input.password);
 
-  const row = await tenantDb.withTenant(input.tenantId, (trx) =>
-    trx
-      .insertInto('users')
-      .values({
-        tenant_id: input.tenantId,
-        email,
-        password_hash: passwordHash,
-        role: input.role,
-        active: input.active ?? true,
-      })
-      .returning(['id', 'tenant_id', 'email', 'role', 'active'])
-      .executeTakeFirstOrThrow(),
-  );
+  const row = await tenantDb
+    .withTenant(input.tenantId, async (trx) => {
+      const created = await trx
+        .insertInto('users')
+        .values({
+          tenant_id: input.tenantId,
+          email,
+          password_hash: passwordHash,
+          role: input.role,
+          active: input.active ?? true,
+        })
+        .returning(['id', 'tenant_id', 'email', 'role', 'active'])
+        .executeTakeFirstOrThrow();
+      await trx
+        .insertInto('audit_events')
+        .values({
+          tenant_id: input.tenantId,
+          order_id: null,
+          actor: input.actor ?? 'system',
+          type: 'user.created',
+          payload: { userId: created.id, role: created.role },
+        })
+        .execute();
+      return created;
+    })
+    .catch((error: unknown) => {
+      throw isUniqueViolation(error) ? new StaffEmailTakenError(email) : error;
+    });
 
   return {
     id: row.id,
