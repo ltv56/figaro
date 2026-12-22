@@ -6,6 +6,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { ZodError } from 'zod';
+import { ConversationNotFoundError } from '../conversation/worker.js';
 import {
   IdempotencyKeyMismatchError,
   InsufficientStockError,
@@ -65,6 +66,10 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     } else if (exception instanceof OrderNotFoundError) {
       status = HttpStatus.NOT_FOUND;
       title = 'Order Not Found';
+      detail = exception.message;
+    } else if (exception instanceof ConversationNotFoundError) {
+      status = HttpStatus.NOT_FOUND;
+      title = 'Conversation Not Found';
       detail = exception.message;
     } else if (exception instanceof OrderConflictError) {
       status = HttpStatus.CONFLICT;

@@ -557,4 +557,25 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
     expect(stored.settings['debounce_seconds']).toBe(9);
     expect(stored.settings['max_line_qty']).toBe(777);
   });
+
+  test('takeover and release return 404 for a non-existent conversation', async () => {
+    const unknownId = randomUUID();
+    const takeRes = await fetch(
+      `${baseUrl}/conversations/${unknownId}/takeover`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${salesToken}` },
+      },
+    );
+    expect(takeRes.status).toBe(404);
+
+    const relRes = await fetch(
+      `${baseUrl}/conversations/${unknownId}/release`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${salesToken}` },
+      },
+    );
+    expect(relRes.status).toBe(404);
+  });
 });

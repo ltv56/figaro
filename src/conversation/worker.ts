@@ -17,6 +17,14 @@ import {
 } from '../orders/state-machine.js';
 import { PROCESS_TURN_QUEUE } from './queue.js';
 
+export class ConversationNotFoundError extends Error {
+  public readonly statusCode = 404;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConversationNotFoundError';
+  }
+}
+
 export interface ProcessTurnResult {
   status: 'processed' | 'skipped' | 'discarded';
   reason?: string;
@@ -657,14 +665,21 @@ export async function setConversationBotPaused(
   },
 ): Promise<void> {
   await tenantDb.withTenant(input.tenantId, async (trx) => {
-    await trx
+    const updated = await trx
       .updateTable('conversations')
       .set({
         bot_paused: input.paused,
         updated_at: new Date(),
       })
       .where('id', '=', input.conversationId)
-      .execute();
+      .returning(['id'])
+      .executeTakeFirst();
+
+    if (!updated) {
+      throw new ConversationNotFoundError(
+        `Conversation ${input.conversationId} not found`,
+      );
+    }
 
     // Advance seq watermark on release so messages handled by sales during takeover are not re-ordered by bot
     if (!input.paused) {
