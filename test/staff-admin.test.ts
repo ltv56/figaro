@@ -331,4 +331,38 @@ describe('Staff administration', () => {
       await set(b.id, true);
     }
   });
+
+  test('admin and accountant can page through customers', async () => {
+    const admin = await adminToken();
+    await createUser(tenantDb, {
+      tenantId,
+      email: 'acc@minhan.local',
+      password: 'StaffPassword#1',
+      role: 'accountant',
+    });
+    const accountant = await tokenOf('acc@minhan.local', 'StaffPassword#1');
+    await ownerPool.query(
+      `INSERT INTO customers (tenant_id, name, phone, tier)
+       SELECT id, 'Other customer', '0000000001', 'retail'
+       FROM tenants WHERE slug = 'other'`,
+    );
+
+    const res = await api('GET', '/customers', accountant);
+    expect(res.status).toBe(200);
+    const { customers } = (await res.json()) as {
+      customers: { id: string; name: string; creditLimitVnd: number | null }[];
+    };
+    expect(customers.length).toBeGreaterThan(1);
+    expect(customers.map((c) => c.name)).not.toContain('Other customer');
+    expect(customers[0]).toHaveProperty('creditLimitVnd', null);
+
+    const page = await api('GET', '/customers?limit=1&offset=1', admin);
+    expect(await page.json()).toEqual({ customers: [customers[1]] });
+
+    for (const query of ['limit=0', 'limit=501', 'offset=-1', 'limit=x']) {
+      expect((await api('GET', `/customers?${query}`, admin)).status).toBe(400);
+    }
+    const sales = await tokenOf('sale@minhan.local', 'SalePassword#1');
+    expect((await api('GET', '/customers', sales)).status).toBe(403);
+  });
 });

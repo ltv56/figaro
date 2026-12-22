@@ -49,6 +49,7 @@ import {
   salesEditOrderLine,
   salesRejectOrder,
 } from '../orders/sales-actions.js';
+import { listCustomers } from '../tenants/customers.js';
 import { importCatalogCsv } from '../tenants/catalog-import.js';
 import {
   AuthError,
@@ -89,6 +90,11 @@ const UpdateStaffSchema = z
     (v) => v.role !== undefined || v.active !== undefined,
     'role or active is required',
   );
+
+const PageSchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  offset: z.coerce.number().int().min(0).default(0),
+});
 
 const WebhookChatSchema = z.object({
   customerId: z.string().uuid().optional(),
@@ -1013,6 +1019,21 @@ export class FigaroController {
         .execute(),
     );
     return { events };
+  }
+
+  @Get('customers')
+  async customers(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['accountant', 'admin']);
+    const page = PageSchema.parse(query);
+    return {
+      customers: await listCustomers(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        ...page,
+      }),
+    };
   }
 
   @Get('customers/:id/ledger')
