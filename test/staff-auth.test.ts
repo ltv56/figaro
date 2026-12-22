@@ -25,7 +25,7 @@ import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
 
-describe('Staff Auth: login with roles', () => {
+describe('Staff Auth: login, roles, and immediate revocation', () => {
   let container: StartedPostgreSqlContainer;
   let ownerPool: pg.Pool;
   let appPool: pg.Pool;
@@ -91,7 +91,7 @@ describe('Staff Auth: login with roles', () => {
     await container?.stop();
   });
 
-  test('1. POST /auth/login verifies password (case-insensitive email)', async () => {
+  test('1. POST /auth/login verifies password (case-insensitive email) and deactivating user revokes token immediately', async () => {
     const user = await createUser(tenantDb, {
       tenantId,
       email: 'linh.sales@minhan.local',
@@ -144,6 +144,19 @@ describe('Staff Auth: login with roles', () => {
       headers: { authorization: `Bearer ${body.token}` },
     });
     expect(q1.status).toBe(200);
+
+    await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .updateTable('users')
+        .set({ active: false })
+        .where('id', '=', user.id)
+        .execute(),
+    );
+
+    const q2 = await fetch(`${baseUrl}/review-queue`, {
+      headers: { authorization: `Bearer ${body.token}` },
+    });
+    expect(q2.status).toBe(401);
   });
 
   test('2. Role enforcement: warehouse and accountant cannot access sales review-queue or admin endpoints', async () => {

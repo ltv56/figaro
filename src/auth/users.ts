@@ -160,3 +160,30 @@ export async function authenticateUser(
     },
   };
 }
+
+export async function assertActiveStaffUser(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    userId: string;
+    allowedRoles: readonly AuthRole[];
+  },
+): Promise<void> {
+  const user = await tenantDb.withTenant(input.tenantId, (trx) =>
+    trx
+      .selectFrom('users')
+      .select(['active', 'role'])
+      .where('id', '=', input.userId)
+      .executeTakeFirst(),
+  );
+
+  if (!user || !user.active) {
+    throw new AuthError(401, 'User account is inactive or revoked');
+  }
+  if (!input.allowedRoles.includes(user.role as AuthRole)) {
+    throw new AuthError(
+      403,
+      `Role ${user.role} is not permitted for this endpoint`,
+    );
+  }
+}

@@ -18,7 +18,7 @@ import {
 } from '@nestjs/common';
 import { sql } from 'kysely';
 import { z } from 'zod';
-import { authenticateUser } from '../auth/users.js';
+import { assertActiveStaffUser, authenticateUser } from '../auth/users.js';
 import { ingestInboundMessage } from '../conversation/ingest.js';
 import {
   customerConfirmOrder,
@@ -38,6 +38,8 @@ import {
   extractAuthClaims,
   getJwtSecret,
   signToken,
+  type AuthClaims,
+  type AuthRole,
 } from './auth.js';
 import { SlidingWindowRateLimiter } from './rate-limit.js';
 import { verifyWebhookSignature } from './webhook-signature.js';
@@ -133,6 +135,21 @@ export class FigaroController {
 
   private isDemoMode(): boolean {
     return process.env['DEMO_MODE'] === 'true';
+  }
+
+  private async authenticate(
+    authHeader: string | undefined,
+    allowedRoles: readonly AuthRole[],
+  ): Promise<AuthClaims> {
+    const claims = extractAuthClaims(authHeader, allowedRoles, this.secret());
+    if (claims.userId) {
+      await assertActiveStaffUser(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        userId: claims.userId,
+        allowedRoles,
+      });
+    }
+    return claims;
   }
 
   @Post('auth/login')
@@ -337,11 +354,11 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['customer', 'sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, [
+      'customer',
+      'sales',
+      'admin',
+    ]);
     const parsed = PostMessageSchema.parse(body);
     const rt = this.rt();
 
@@ -420,11 +437,11 @@ export class FigaroController {
     @Param('id') conversationId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['customer', 'sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, [
+      'customer',
+      'sales',
+      'admin',
+    ]);
     const rt = this.rt();
 
     return rt.tenantDb.withTenant(claims.tenantId, async (trx) => {
@@ -506,11 +523,7 @@ export class FigaroController {
     @Param('id') conversationId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     await setConversationBotPaused(this.rt().tenantDb, {
       tenantId: claims.tenantId,
       conversationId,
@@ -526,11 +539,7 @@ export class FigaroController {
     @Param('id') conversationId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     await setConversationBotPaused(this.rt().tenantDb, {
       tenantId: claims.tenantId,
       conversationId,
@@ -548,7 +557,7 @@ export class FigaroController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = extractAuthClaims(authHeader, ['customer'], this.secret());
+    const claims = await this.authenticate(authHeader, ['customer']);
     if (!claims.customerId) {
       throw new BadRequestException('Customer token missing customerId');
     }
@@ -567,11 +576,7 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Query('status') statusFilter?: string,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     return this.rt().tenantDb.withTenant(claims.tenantId, async (trx) => {
       let query = trx
         .selectFrom('orders')
@@ -671,11 +676,7 @@ export class FigaroController {
     @Headers('if-match') ifMatch: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     const expectedVersion = parseIfMatch(ifMatch);
     const lineNo = Number(lineNoRaw);
     if (!Number.isInteger(lineNo) || lineNo < 1) {
@@ -703,11 +704,7 @@ export class FigaroController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     this.rateLimit(
       'APPROVE_RATE_LIMIT_PER_MIN',
       `approve:${claims.tenantId}`,
@@ -737,11 +734,7 @@ export class FigaroController {
     @Headers('if-match') ifMatch: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     const expectedVersion = parseIfMatch(ifMatch);
     const parsed = RejectSchema.parse(body);
 
@@ -762,11 +755,11 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['customer', 'sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, [
+      'customer',
+      'sales',
+      'admin',
+    ]);
     const parsed = CancelSchema.parse(body ?? {});
     if (claims.role === 'customer') {
       if (!claims.customerId) {
@@ -797,11 +790,7 @@ export class FigaroController {
     @Param('id') orderId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     const events = await this.rt().tenantDb.withTenant(claims.tenantId, (trx) =>
       trx
         .selectFrom('audit_events')
@@ -815,11 +804,7 @@ export class FigaroController {
 
   @Get('audit')
   async tenantAudit(@Headers('authorization') authHeader: string | undefined) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     const events = await this.rt().tenantDb.withTenant(claims.tenantId, (trx) =>
       trx
         .selectFrom('audit_events')
@@ -847,7 +832,7 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = extractAuthClaims(authHeader, ['admin'], this.secret());
+    const claims = await this.authenticate(authHeader, ['admin']);
     const parsed = CsvImportSchema.parse(body);
 
     return this.rt().tenantDb.withTenant(claims.tenantId, async (trx) => {
@@ -884,7 +869,7 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = extractAuthClaims(authHeader, ['admin'], this.secret());
+    const claims = await this.authenticate(authHeader, ['admin']);
     const parsed = SettingsSchema.parse(body);
 
     return this.rt().tenantDb.withTenant(claims.tenantId, async (trx) => {
@@ -922,11 +907,7 @@ export class FigaroController {
 
   @Get('products')
   async listProducts(@Headers('authorization') authHeader: string | undefined) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     const products = await this.rt().tenantDb.withTenant(
       claims.tenantId,
       async (trx) => {
@@ -1010,11 +991,7 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Query('q') q = '',
   ) {
-    const claims = extractAuthClaims(
-      authHeader,
-      ['sales', 'admin'],
-      this.secret(),
-    );
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     const results = await this.rt().tenantDb.withTenant(
       claims.tenantId,
       async (trx) => {
