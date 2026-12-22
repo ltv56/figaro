@@ -180,6 +180,10 @@ export async function processConversationTurn(
       .where('id', '=', input.tenantId)
       .executeTakeFirstOrThrow();
 
+    if (tenant.settings?.['ai_enabled'] === false) {
+      return { aiDisabled: true as const };
+    }
+
     const openOrder = await trx
       .selectFrom('orders')
       .select(['id', 'status', 'version'])
@@ -232,7 +236,7 @@ export async function processConversationTurn(
           }));
         openOrderLines.push({
           lineNo: l.line_no,
-          rawText: l.raw_text,
+          rawText: l.raw_text ?? '',
           productQuery: l.product_query,
           status: l.match_status,
           productId: l.product_id,
@@ -249,6 +253,7 @@ export async function processConversationTurn(
 
     const upto = newMessages[newMessages.length - 1]!.seq;
     return {
+      aiDisabled: false as const,
       customerId: customer.id,
       customerTier: customer.tier,
       settings: parseTenantSettings(tenant.settings),
@@ -263,6 +268,9 @@ export async function processConversationTurn(
 
   if (!snapshot) {
     return { status: 'skipped', reason: 'no_new_messages_or_paused' };
+  }
+  if (snapshot.aiDisabled) {
+    return { status: 'skipped', reason: 'ai_disabled' };
   }
 
   // Phase 2: AI + matching OUTSIDE any held DB transaction

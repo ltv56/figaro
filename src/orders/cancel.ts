@@ -150,7 +150,7 @@ export async function cancelOrder(
       })
       .execute();
 
-    if (input.boss) {
+    if (input.boss && updated.conversation_id) {
       await input.boss.send(
         NOTIFY_CUSTOMER_QUEUE,
         {

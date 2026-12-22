@@ -34,6 +34,7 @@ export interface CustomersTable {
   phone: string;
   tier: string;
   channel_user_id: string | null;
+  assigned_to: ColumnType<string | null, string | null | undefined>;
   created_at: Timestamp;
 }
 
@@ -44,6 +45,7 @@ export interface ProductsTable {
   name: string;
   name_norm: string;
   category: string | null;
+  brand: ColumnType<string | null, string | null | undefined>;
   active: ColumnType<boolean, boolean | undefined>;
   created_at: Timestamp;
 }
@@ -108,9 +110,11 @@ export interface MessagesTable {
 export interface OrdersTable {
   id: Generated<string>;
   tenant_id: string;
-  conversation_id: string;
+  conversation_id: string | null;
   customer_id: string;
   status: string;
+  source: ColumnType<string, string | undefined>;
+  created_by: ColumnType<string | null, string | null | undefined>;
   total_vnd: ColumnType<number, number | undefined>;
   idempotency_key: string;
   version: ColumnType<number, number | undefined>;
@@ -122,7 +126,7 @@ export interface OrderLinesTable {
   tenant_id: string;
   order_id: string;
   line_no: number;
-  raw_text: string;
+  raw_text: string | null;
   product_query: ColumnType<string | null, string | null | undefined>;
   product_unit_id: string | null;
   qty: number | null;

@@ -240,7 +240,7 @@ export async function approveOrder(
       })
       .execute();
 
-    if (input.boss) {
+    if (input.boss && updatedOrder.conversation_id) {
       await input.boss.send(
         NOTIFY_CUSTOMER_QUEUE,
         {
