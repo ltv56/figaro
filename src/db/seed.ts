@@ -473,7 +473,7 @@ export async function seedTenantA(ownerPool: Pool): Promise<SeedResult> {
         }
       }
 
-      await trx
+      const insertedInv = await trx
         .insertInto('inventory')
         .values({
           tenant_id: tenant.id,
@@ -485,7 +485,24 @@ export async function seedTenantA(ownerPool: Pool): Promise<SeedResult> {
         .onConflict((oc) =>
           oc.columns(['tenant_id', 'product_id', 'warehouse_id']).doNothing(),
         )
-        .execute();
+        .returning(['product_id'])
+        .executeTakeFirst();
+
+      if (insertedInv && item.onHand > 0) {
+        await trx
+          .insertInto('stock_movements')
+          .values({
+            tenant_id: tenant.id,
+            product_id: product.id,
+            warehouse_id: warehouse.id,
+            qty: item.onHand,
+            type: 'opening',
+            order_id: null,
+            reason: 'seed',
+            actor: 'system:seed',
+          })
+          .execute();
+      }
     }
 
     return {

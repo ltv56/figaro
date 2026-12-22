@@ -127,7 +127,7 @@ export async function cancelOrder(
       if (reservations.length > 0) {
         await trx
           .updateTable('stock_reservations')
-          .set({ released_at: new Date() })
+          .set({ released_at: new Date(), closed_reason: 'cancelled' })
           .where('order_id', '=', order.id)
           .where('released_at', 'is', null)
           .execute();

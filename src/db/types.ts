@@ -147,6 +147,7 @@ export interface StockReservationsTable {
   qty: number;
   created_at: Timestamp;
   released_at: ColumnType<Date | null, Date | string | null | undefined>;
+  closed_reason: ColumnType<string | null, string | null | undefined>;
 }
 
 export interface AuditEventsTable {
@@ -209,6 +210,19 @@ export interface UsersTable {
   updated_at: Timestamp;
 }
 
+export interface StockMovementsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  product_id: string;
+  warehouse_id: string;
+  qty: number;
+  type: string;
+  order_id: string | null;
+  reason: string | null;
+  actor: string;
+  created_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -228,4 +242,5 @@ export interface Database {
   idempotency_keys: IdempotencyKeysTable;
   tenant_webhook_secrets: TenantWebhookSecretsTable;
   users: UsersTable;
+  stock_movements: StockMovementsTable;
 }

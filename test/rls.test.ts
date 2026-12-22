@@ -30,6 +30,7 @@ const ALL_TABLES = [
   'idempotency_keys',
   'tenant_webhook_secrets',
   'users',
+  'stock_movements',
 ] as const;
 
 interface SeededIds {
@@ -266,6 +267,20 @@ async function seedTenantFixture(
       password_hash: 'scrypt$00$00',
       role: 'sales',
       active: true,
+    })
+    .execute();
+
+  await ownerDb
+    .insertInto('stock_movements')
+    .values({
+      tenant_id: tenantId,
+      product_id: productId,
+      warehouse_id: warehouseId,
+      qty: 100,
+      type: 'opening',
+      order_id: null,
+      reason: 'seed',
+      actor: 'system',
     })
     .execute();
 

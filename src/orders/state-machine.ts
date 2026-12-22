@@ -7,6 +7,9 @@ export type OrderStatus =
   | 'awaiting_customer'
   | 'awaiting_review'
   | 'confirmed'
+  | 'shipping'
+  | 'delivered'
+  | 'returned'
   | 'rejected'
   | 'cancelled';
 
@@ -53,7 +56,10 @@ export const ALLOWED_ORDER_TRANSITIONS: Record<
     'rejected',
     'cancelled',
   ],
-  confirmed: ['cancelled'],
+  confirmed: ['shipping', 'cancelled'],
+  shipping: ['delivered', 'returned'],
+  delivered: [],
+  returned: [],
   rejected: [],
   cancelled: [],
 };

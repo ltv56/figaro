@@ -49,5 +49,15 @@ describe('Tenant A seed', () => {
         (p) => p.sku === 'TC-DEN-1KG' && p.name_norm === 'tran chau den 1kg',
       ),
     ).toBe(true);
+
+    // Seeding twice must not double the opening rows
+    const mismatched = await ownerPool.query(`
+      SELECT i.product_id
+      FROM inventory i
+      LEFT JOIN stock_movements m USING (tenant_id, product_id, warehouse_id)
+      GROUP BY i.tenant_id, i.product_id, i.warehouse_id, i.on_hand
+      HAVING i.on_hand <> COALESCE(SUM(m.qty), 0)
+    `);
+    expect(mismatched.rows).toEqual([]);
   });
 });

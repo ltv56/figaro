@@ -25,9 +25,14 @@ import {
   processConversationTurn,
   setConversationBotPaused,
 } from '../conversation/worker.js';
+import {
+  recordStockAdjustment,
+  recordStockReceipt,
+} from '../inventory/stock-ledger.js';
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
+import { deliverOrder, returnOrder, shipOrder } from '../orders/fulfillment.js';
 import { createManualOrder } from '../orders/manual-order.js';
 import {
   salesEditOrderLine,
@@ -102,6 +107,23 @@ const RejectSchema = z.object({
 
 const CancelSchema = z.object({
   reason: z.string().trim().max(500).optional(),
+});
+
+const StockReceiptSchema = z.object({
+  productId: z.string().uuid(),
+  warehouseId: z.string().uuid().optional(),
+  qty: z.number().int().positive(),
+  reason: z.string().trim().max(500).optional(),
+});
+
+const StockAdjustmentSchema = z.object({
+  productId: z.string().uuid(),
+  warehouseId: z.string().uuid().optional(),
+  qtyDelta: z
+    .number()
+    .int()
+    .refine((v) => v !== 0, 'qtyDelta must be non-zero'),
+  reason: z.string().trim().min(1).max(500),
 });
 
 const CsvImportSchema = z.object({
@@ -775,6 +797,75 @@ export class FigaroController {
     });
   }
 
+  @Post('orders/:id/ship')
+  @HttpCode(200)
+  async ship(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const expectedVersion = parseIfMatch(ifMatch);
+    return shipOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+    });
+  }
+
+  @Post('orders/:id/deliver')
+  @HttpCode(200)
+  async deliver(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const expectedVersion = parseIfMatch(ifMatch);
+    return deliverOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+    });
+  }
+
+  @Post('orders/:id/return')
+  @HttpCode(200)
+  async returnShippedOrder(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const expectedVersion = parseIfMatch(ifMatch);
+    const parsed = CancelSchema.parse(body ?? {});
+    return returnOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+      reason: parsed.reason,
+    });
+  }
+
   @Post('orders/:id/reject')
   @HttpCode(200)
   async reject(
@@ -873,6 +964,52 @@ export class FigaroController {
         .execute(),
     );
     return { events };
+  }
+
+  @Post('stock/receipts')
+  @HttpCode(201)
+  async stockReceipt(
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const parsed = StockReceiptSchema.parse(body);
+    return recordStockReceipt(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      productId: parsed.productId,
+      warehouseId: parsed.warehouseId,
+      qty: parsed.qty,
+      reason: parsed.reason,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+    });
+  }
+
+  @Post('stock/adjustments')
+  @HttpCode(201)
+  async stockAdjustment(
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const parsed = StockAdjustmentSchema.parse(body);
+    return recordStockAdjustment(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      productId: parsed.productId,
+      warehouseId: parsed.warehouseId,
+      qtyDelta: parsed.qtyDelta,
+      reason: parsed.reason,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+    });
   }
 
   @Post('admin/catalog/import')
