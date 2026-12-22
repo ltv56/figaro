@@ -87,6 +87,8 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | `PATCH`        | `/orders/:id/lines/:lineNo`               | Sales                    | Edit line (`If-Match`), recompute price, bump version (chat returns to `awaiting_customer`)        |
 | `POST`         | `/orders/:id/approve`                     | Sales, Admin             | Approve with `Idempotency-Key` + `If-Match`, check credit limit & reserve stock in one transaction |
 | `POST`         | `/orders/:id/ship` / `deliver` / `return` | Warehouse, Admin         | Warehouse fulfillment transitions (`Idempotency-Key` + `If-Match`, stock & ledger postings)        |
+| `GET`          | `/fulfillment/orders`                     | Warehouse, Admin         | Orders to ship (`?status=confirmed` or `shipping`), oldest change first, without money             |
+| `GET`          | `/products`                               | Sales, Warehouse, Admin  | Active products with units and stock; the warehouse gets no prices                                 |
 | `POST`         | `/orders/:id/reject` / `cancel`           | Sales / Customer         | Reject or cancel (releases reservations in sorted order; disallowed once `shipping`)               |
 | `POST`         | `/stock/receipts` / `adjustments`         | Warehouse, Admin         | Record stock receipts or reasoned adjustments in `inventory` and append-only `stock_movements`     |
 | `GET` / `POST` | `/admin/users`                            | Admin                    | List and create staff accounts (first admin: `pnpm staff:create`)                                  |

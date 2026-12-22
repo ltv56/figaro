@@ -144,6 +144,27 @@ curl -s -X POST "$API/customers/$CUSTOMER_ID/payments" -H "$AUTH" -H "$JSON" -H 
 curl -s -H "$AUTH" "$API/customers/$CUSTOMER_ID/ledger" | jq '{balanceVnd, types: [.entries[].type]}'
 ```
 
+### What the warehouse sees
+
+Uses `API`, `AUTH`, `JSON` and `RUN` from above. Create a warehouse account as in section 3, then:
+
+```bash
+read -rs WAREHOUSE_PASSWORD
+WH_TOKEN=$(curl -s -X POST "$API/auth/login" -H "$JSON" \
+  -d "{\"tenantSlug\":\"minh-an\",\"email\":\"kho@example.test\",\"password\":\"$WAREHOUSE_PASSWORD\"}" | jq -r .token)
+WH="Authorization: Bearer $WH_TOKEN"
+
+# Approved orders with the version to send in If-Match; no prices or totals
+curl -s -H "$WH" "$API/fulfillment/orders" | jq '.orders'
+curl -s -H "$WH" "$API/fulfillment/orders?status=shipping" | jq '.orders'
+
+# Stock per warehouse; units have no pricesByTier for this role
+curl -s -H "$WH" "$API/products" | jq '.products[0]'
+
+# Error path: only confirmed and shipping can be listed (400)
+curl -s -H "$WH" "$API/fulfillment/orders?status=delivered" | jq -c .
+```
+
 ## 5. Running Evaluations
 
 ```bash
