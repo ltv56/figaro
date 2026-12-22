@@ -150,6 +150,9 @@ export function App() {
       await apiRequest(`/orders/${order.id}/customer-confirm`, {
         method: 'POST',
         token: boot.tokens.customer,
+        headers: {
+          'idempotency-key': `ui-confirm-${order.id}-v${order.version}`,
+        },
         body: { version: order.version },
       });
       notify('Khách đã xác nhận đơn — chuyển sang hàng chờ sale duyệt!');
@@ -499,9 +502,22 @@ export function App() {
                           ({order.customer_tier}) · v{order.version}
                         </span>
                       </div>
-                      <span className={statusBadgeClass(order.status)}>
-                        {order.status}
-                      </span>
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: 6,
+                          alignItems: 'center',
+                        }}
+                      >
+                        {(order.unseen_customer_messages_count ?? 0) > 0 && (
+                          <span className="badge badge-awaiting">
+                            +{order.unseen_customer_messages_count} tin mới
+                          </span>
+                        )}
+                        <span className={statusBadgeClass(order.status)}>
+                          {order.status}
+                        </span>
+                      </div>
                     </div>
 
                     <table className="lines-table">

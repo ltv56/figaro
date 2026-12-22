@@ -55,6 +55,7 @@ export interface OrderView {
   total_vnd: number;
   version: number;
   updated_at: string;
+  unseen_customer_messages_count?: number;
   lines: OrderLineView[];
 }
 

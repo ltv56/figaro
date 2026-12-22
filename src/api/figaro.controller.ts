@@ -16,6 +16,7 @@ import {
   Query,
   Req,
 } from '@nestjs/common';
+import { sql } from 'kysely';
 import { z } from 'zod';
 import { ingestInboundMessage } from '../conversation/ingest.js';
 import {
@@ -37,6 +38,7 @@ import {
   getJwtSecret,
   signToken,
 } from './auth.js';
+import { SlidingWindowRateLimiter } from './rate-limit.js';
 import { verifyWebhookSignature } from './webhook-signature.js';
 import {
   FIGARO_RUNTIME,
@@ -105,6 +107,8 @@ function parseIfMatch(header: string | undefined): number {
 
 @Controller()
 export class FigaroController {
+  private readonly rateLimiter = new SlidingWindowRateLimiter();
+
   constructor(
     private readonly managed: ManagedFigaroRuntime,
     @Optional()
@@ -122,6 +126,14 @@ export class FigaroController {
 
   private isDemoMode(): boolean {
     return process.env['DEMO_MODE'] === 'true';
+  }
+
+  private rateLimit(envVar: string, key: string, defaultLimit: number): void {
+    const raw = process.env[envVar];
+    const limit = raw ? Number(raw) : defaultLimit;
+    if (Number.isFinite(limit) && limit > 0) {
+      this.rateLimiter.check(key, limit);
+    }
   }
 
   // Dev demo helper: only enabled when DEMO_MODE=true
@@ -194,6 +206,7 @@ export class FigaroController {
     @Body() body: unknown,
   ) {
     const rt = this.rt();
+    this.rateLimit('WEBHOOK_RATE_LIMIT_PER_MIN', `webhook:${tenantSlug}`, 120);
     const tenantId = await rt.tenantDb.lookupTenantIdBySlug(tenantSlug);
     if (!tenantId) {
       throw new NotFoundException(`Tenant ${tenantSlug} not found`);
@@ -461,6 +474,7 @@ export class FigaroController {
   async confirmByCustomer(
     @Param('id') orderId: string,
     @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() body: unknown,
   ) {
     const claims = extractAuthClaims(authHeader, ['customer'], this.secret());
@@ -473,6 +487,7 @@ export class FigaroController {
       orderId,
       expectedVersion: parsed.version,
       customerId: claims.customerId,
+      idempotencyKey: idempotencyKey?.trim() || undefined,
     });
   }
 
@@ -511,6 +526,23 @@ export class FigaroController {
 
       const orders = await query.limit(50).execute();
       if (orders.length === 0) return { orders: [] };
+
+      const convIds = [...new Set(orders.map((o) => o.conversation_id))];
+      const unseenRows = await sql<{
+        conversation_id: string;
+        unseen_count: number;
+      }>`
+        SELECT m.conversation_id, COUNT(*)::bigint AS unseen_count
+        FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id
+        WHERE m.conversation_id = ANY(${convIds}::uuid[])
+          AND m.direction = 'inbound'
+          AND m.seq > c.last_processed_seq
+        GROUP BY m.conversation_id
+      `.execute(trx);
+      const unseenByConv = new Map(
+        unseenRows.rows.map((r) => [r.conversation_id, r.unseen_count]),
+      );
 
       const lines = await trx
         .selectFrom('order_lines')
@@ -552,6 +584,8 @@ export class FigaroController {
       return {
         orders: orders.map((o) => ({
           ...o,
+          unseen_customer_messages_count:
+            unseenByConv.get(o.conversation_id) ?? 0,
           lines: linesByOrder.get(o.id) ?? [],
         })),
       };
@@ -602,6 +636,11 @@ export class FigaroController {
       authHeader,
       ['sales', 'admin'],
       this.secret(),
+    );
+    this.rateLimit(
+      'APPROVE_RATE_LIMIT_PER_MIN',
+      `approve:${claims.tenantId}`,
+      120,
     );
     if (!idempotencyKey || idempotencyKey.trim().length === 0) {
       throw new BadRequestException('Missing Idempotency-Key header');
@@ -754,9 +793,24 @@ export class FigaroController {
         .selectFrom('tenants')
         .select(['settings'])
         .where('id', '=', claims.tenantId)
+        .forNoKeyUpdate()
         .executeTakeFirstOrThrow();
 
       const merged = { ...current.settings, ...parsed };
+      const askThreshold =
+        typeof merged['ask_threshold'] === 'number'
+          ? merged['ask_threshold']
+          : 0.5;
+      const autoAcceptThreshold =
+        typeof merged['auto_accept_threshold'] === 'number'
+          ? merged['auto_accept_threshold']
+          : 0.9;
+      if (askThreshold >= autoAcceptThreshold) {
+        throw new BadRequestException(
+          `ask_threshold (${askThreshold}) must be strictly less than auto_accept_threshold (${autoAcceptThreshold})`,
+        );
+      }
+
       await trx
         .updateTable('tenants')
         .set({ settings: merged })

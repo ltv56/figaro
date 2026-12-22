@@ -589,4 +589,20 @@ describe('Schema & RLS isolation', () => {
     );
     expect(typeof raw.rows[0]?.total_vnd).toBe('string');
   });
+
+  test('11. schema enforces single default warehouse per tenant and valid orders.status CHECK', async () => {
+    await expect(
+      ownerPool.query(
+        `INSERT INTO warehouses (tenant_id, name, is_default) VALUES ($1, 'Second Default', true)`,
+        [tenantA.tenantId],
+      ),
+    ).rejects.toThrow(/warehouses_one_default_per_tenant_idx|unique/i);
+
+    await expect(
+      ownerPool.query(
+        `UPDATE orders SET status = 'bogus_status' WHERE id = $1`,
+        [tenantA.orderId],
+      ),
+    ).rejects.toThrow(/orders_status_valid_chk|check/i);
+  });
 });

@@ -6,6 +6,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { ZodError } from 'zod';
+import { ConversationNotFoundError } from '../conversation/worker.js';
 import {
   IdempotencyKeyMismatchError,
   InsufficientStockError,
@@ -16,6 +17,7 @@ import {
   OrderNotFoundError,
 } from '../orders/state-machine.js';
 import { AuthError } from './auth.js';
+import { RateLimitExceededError } from './rate-limit.js';
 
 interface HttpRequestLike {
   originalUrl?: string;
@@ -66,6 +68,10 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       status = HttpStatus.NOT_FOUND;
       title = 'Order Not Found';
       detail = exception.message;
+    } else if (exception instanceof ConversationNotFoundError) {
+      status = HttpStatus.NOT_FOUND;
+      title = 'Conversation Not Found';
+      detail = exception.message;
     } else if (exception instanceof OrderConflictError) {
       status = HttpStatus.CONFLICT;
       title = 'Order Conflict';
@@ -77,6 +83,11 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       status = HttpStatus.BAD_REQUEST;
       title = 'Invalid Order Edit';
       detail = exception.message;
+    } else if (exception instanceof RateLimitExceededError) {
+      status = HttpStatus.TOO_MANY_REQUESTS;
+      title = 'Too Many Requests';
+      detail = exception.message;
+      extra['retryAfterSeconds'] = exception.retryAfterSeconds;
     } else if (exception instanceof HttpException) {
       status = exception.getStatus();
       const body = exception.getResponse();
