@@ -27,7 +27,7 @@ export async function getLastOrderProductIds(
     .selectFrom('orders')
     .select(['id'])
     .where('customer_id', '=', input.customerId)
-    .where('status', '=', 'confirmed')
+    .where('status', 'in', ['confirmed', 'shipping', 'delivered'])
     .orderBy('created_at', 'desc')
     .limit(1)
     .executeTakeFirst();

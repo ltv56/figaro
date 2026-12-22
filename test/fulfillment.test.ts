@@ -38,6 +38,7 @@ import {
   shipOrder,
 } from '../src/orders/fulfillment.js';
 import { createManualOrder } from '../src/orders/manual-order.js';
+import { getLastOrderProductIds } from '../src/orders/pricing.js';
 
 describe('Fulfillment & Invariants 7-8: ship, deliver, return, and stock ledger consistency', () => {
   let container: StartedPostgreSqlContainer;
@@ -400,5 +401,33 @@ describe('Fulfillment & Invariants 7-8: ship, deliver, return, and stock ledger 
     for (const row of check.rows) {
       expect(row.ledger_sum).toBe(row.on_hand);
     }
+  });
+
+  test('4. An order still counts as the last order after it ships', async () => {
+    const lastOrder = () =>
+      tenantDb.withTenant(tenantId, (trx) =>
+        getLastOrderProductIds(trx, { customerId }),
+      );
+    const { orderId, version } = await createAndApproveOrder(1, 1);
+    const expected = new Set([products[1]!.productId]);
+    expect(await lastOrder()).toEqual(expected);
+
+    await shipOrder(tenantDb, {
+      tenantId,
+      orderId,
+      expectedVersion: version,
+      idempotencyKey: `hist-ship-${randomUUID()}`,
+      actor: 'wh:1',
+    });
+    expect(await lastOrder()).toEqual(expected);
+
+    await deliverOrder(tenantDb, {
+      tenantId,
+      orderId,
+      expectedVersion: version + 1,
+      idempotencyKey: `hist-del-${randomUUID()}`,
+      actor: 'wh:1',
+    });
+    expect(await lastOrder()).toEqual(expected);
   });
 });
