@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { sql } from 'kysely';
+import { sql, type Transaction } from 'kysely';
 import { fromKysely, type PgBoss } from 'pg-boss';
 import type { LlmProvider } from '../agent/llm-provider.js';
 import {
@@ -9,6 +9,7 @@ import {
   type TenantMatchingSettings,
 } from '../agent/pipeline.js';
 import type { TenantDb } from '../db/tenant-db.js';
+import type { Database } from '../db/types.js';
 import { IdempotencyKeyMismatchError } from '../orders/approve.js';
 import {
   advanceConversationLastProcessedSeq,
@@ -775,4 +776,27 @@ export async function setConversationBotPaused(
       })
       .execute();
   });
+}
+
+// Staff handled what came in while AI was off, so the bot must not order it again.
+// Orders in review keep their marker: it drives the unread count in the review queue.
+export async function skipMessagesFromAiOffPeriod(
+  trx: Transaction<Database>,
+): Promise<void> {
+  await sql`
+    UPDATE conversations c
+    SET last_processed_seq = m.max_seq, updated_at = now()
+    FROM (
+      SELECT conversation_id, MAX(seq) AS max_seq
+      FROM messages
+      WHERE direction = 'inbound'
+      GROUP BY conversation_id
+    ) m
+    WHERE m.conversation_id = c.id
+      AND m.max_seq > c.last_processed_seq
+      AND NOT EXISTS (
+        SELECT 1 FROM orders o
+        WHERE o.conversation_id = c.id AND o.status = 'awaiting_review'
+      )
+  `.execute(trx);
 }

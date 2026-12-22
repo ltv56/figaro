@@ -24,6 +24,7 @@ import {
   customerConfirmOrder,
   processConversationTurn,
   setConversationBotPaused,
+  skipMessagesFromAiOffPeriod,
 } from '../conversation/worker.js';
 import {
   recordStockAdjustment,
@@ -1146,6 +1147,13 @@ export class FigaroController {
         .set({ settings: merged })
         .where('id', '=', claims.tenantId)
         .execute();
+
+      if (
+        current.settings['ai_enabled'] === false &&
+        merged['ai_enabled'] !== false
+      ) {
+        await skipMessagesFromAiOffPeriod(trx);
+      }
 
       return { settings: merged };
     });
