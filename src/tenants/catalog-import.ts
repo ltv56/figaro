@@ -201,8 +201,44 @@ export async function importCatalogCsv(
     return { ok: false, errors };
   }
 
-  // Validate on_hand >= existing reserved BEFORE mutating anything (returns 400 row errors instead of 500 CHECK error)
   const skusInCsv = [...new Set(parsed.map((p) => p.data.sku))];
+
+  // A missing row cannot be locked, so create it empty for products that already exist
+  const missingInv =
+    skusInCsv.length > 0
+      ? await trx
+          .selectFrom('products')
+          .leftJoin('inventory', (join) =>
+            join
+              .onRef('inventory.product_id', '=', 'products.id')
+              .on('inventory.warehouse_id', '=', input.warehouseId),
+          )
+          .select(['products.id'])
+          .where('products.sku', 'in', skusInCsv)
+          .where('inventory.product_id', 'is', null)
+          .orderBy('products.id', 'asc')
+          .execute()
+      : [];
+  if (missingInv.length > 0) {
+    await trx
+      .insertInto('inventory')
+      .values(
+        missingInv.map((p) => ({
+          tenant_id: input.tenantId,
+          product_id: p.id,
+          warehouse_id: input.warehouseId,
+          on_hand: 0,
+          reserved: 0,
+        })),
+      )
+      .onConflict((oc) =>
+        oc.columns(['tenant_id', 'product_id', 'warehouse_id']).doNothing(),
+      )
+      .execute();
+  }
+
+  // Lock stock until commit: the ledger delta below is only right if on_hand cannot move.
+  // Same lock order as approvals (product_id ASC).
   const existingInvRows =
     skusInCsv.length > 0
       ? await trx
@@ -211,8 +247,11 @@ export async function importCatalogCsv(
           .select(['products.sku', 'inventory.on_hand', 'inventory.reserved'])
           .where('products.sku', 'in', skusInCsv)
           .where('inventory.warehouse_id', '=', input.warehouseId)
+          .orderBy('inventory.product_id', 'asc')
+          .forUpdate('inventory')
           .execute()
       : [];
+  // Check on_hand >= reserved here to return row errors (400) instead of a CHECK failure (500)
   const reservedBySku = new Map(
     existingInvRows.map((r) => [r.sku, r.reserved]),
   );
