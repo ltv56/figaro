@@ -45,6 +45,11 @@ export class ManagedFigaroRuntime implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     const appDbUrl = process.env['APP_DATABASE_URL'];
     if (!appDbUrl) {
+      if (process.env['NODE_ENV'] !== 'test' && !process.env['VITEST']) {
+        console.warn(
+          '[figaro] APP_DATABASE_URL is not set; database and background workers are disabled',
+        );
+      }
       return;
     }
     // Fail fast at startup if JWT_SECRET is missing or weak
@@ -53,6 +58,10 @@ export class ManagedFigaroRuntime implements OnModuleInit, OnModuleDestroy {
     this.boss = await createAppBoss(appDbUrl);
     if (process.env['LLM_API_KEY']) {
       this.provider = createDeepSeekProviderFromEnv();
+    } else if (process.env['DISABLE_WORKER'] !== 'true') {
+      console.warn(
+        '[figaro] LLM_API_KEY is not set; process-turn AI worker is disabled',
+      );
     }
 
     if (process.env['DISABLE_WORKER'] !== 'true') {

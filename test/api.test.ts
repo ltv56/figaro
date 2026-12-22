@@ -578,4 +578,135 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
     );
     expect(relRes.status).toBe(404);
   });
+
+  test('customer-confirm honors Idempotency-Key replay and review-queue flags unseen customer messages', async () => {
+    const prevDemo = process.env['DEMO_MODE'];
+    process.env['DEMO_MODE'] = 'true';
+    try {
+      const cust = await tenantDb.withTenant(tenantId, (trx) =>
+        trx
+          .insertInto('customers')
+          .values({
+            tenant_id: tenantId,
+            name: 'Queue Indicator Shop',
+            phone: '0900077777',
+            tier: 'wholesale',
+          })
+          .returning(['id'])
+          .executeTakeFirstOrThrow(),
+      );
+      const token = signToken(
+        {
+          sub: `customer:${cust.id}`,
+          tenantId,
+          role: 'customer',
+          customerId: cust.id,
+        },
+        { secret: jwtSecret },
+      );
+
+      const msgRes = await fetch(`${baseUrl}/conversations/new/messages`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          text: '5 bich tc den',
+          processImmediately: true,
+        }),
+      });
+      expect(msgRes.status).toBe(201);
+      const msgData = (await msgRes.json()) as {
+        conversationId: string;
+        turn: { orderId: string; orderVersion: number };
+      };
+
+      const idemKey = `confirm-idem-${randomUUID()}`;
+      const c1 = await fetch(
+        `${baseUrl}/orders/${msgData.turn.orderId}/customer-confirm`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+            'idempotency-key': idemKey,
+          },
+          body: JSON.stringify({ version: msgData.turn.orderVersion }),
+        },
+      );
+      expect(c1.status).toBe(200);
+      const b1 = (await c1.json()) as { version: number; status: string };
+
+      // Replay with same Idempotency-Key -> 200 identical response instead of 409
+      const c2 = await fetch(
+        `${baseUrl}/orders/${msgData.turn.orderId}/customer-confirm`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+            'idempotency-key': idemKey,
+          },
+          body: JSON.stringify({ version: msgData.turn.orderVersion }),
+        },
+      );
+      expect(c2.status).toBe(200);
+      expect(await c2.json()).toEqual(b1);
+
+      // Customer sends a follow-up message while order is awaiting_review
+      await fetch(
+        `${baseUrl}/conversations/${msgData.conversationId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ text: 'giao truoc 10h sang nha shop' }),
+        },
+      );
+
+      const qRes = await fetch(`${baseUrl}/review-queue`, {
+        headers: { authorization: `Bearer ${salesToken}` },
+      });
+      expect(qRes.status).toBe(200);
+      const qData = (await qRes.json()) as {
+        orders: Array<{ id: string; unseen_customer_messages_count: number }>;
+      };
+      const queued = qData.orders.find((o) => o.id === msgData.turn.orderId);
+      expect(queued?.unseen_customer_messages_count).toBe(1);
+    } finally {
+      if (prevDemo === undefined) delete process.env['DEMO_MODE'];
+      else process.env['DEMO_MODE'] = prevDemo;
+    }
+  });
+
+  test('webhook rate limiter returns 429 problem+json when threshold is exceeded', async () => {
+    const prevLimit = process.env['WEBHOOK_RATE_LIMIT_PER_MIN'];
+    process.env['WEBHOOK_RATE_LIMIT_PER_MIN'] = '2';
+    try {
+      const sendUnsigned = () =>
+        fetch(`${baseUrl}/webhooks/rate-limit-test-slug/chat`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+      const r1 = await sendUnsigned();
+      const r2 = await sendUnsigned();
+      const r3 = await sendUnsigned();
+      expect(r1.status).toBe(404);
+      expect(r2.status).toBe(404);
+      expect(r3.status).toBe(429);
+      expect(r3.headers.get('content-type')).toContain(
+        'application/problem+json',
+      );
+    } finally {
+      if (prevLimit === undefined) {
+        delete process.env['WEBHOOK_RATE_LIMIT_PER_MIN'];
+      } else {
+        process.env['WEBHOOK_RATE_LIMIT_PER_MIN'] = prevLimit;
+      }
+    }
+  });
 });

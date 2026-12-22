@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { sql } from 'kysely';
 import { fromKysely, type PgBoss } from 'pg-boss';
 import type { LlmProvider } from '../agent/llm-provider.js';
@@ -9,6 +9,7 @@ import {
   type TenantMatchingSettings,
 } from '../agent/pipeline.js';
 import type { TenantDb } from '../db/tenant-db.js';
+import { IdempotencyKeyMismatchError } from '../orders/approve.js';
 import {
   advanceConversationLastProcessedSeq,
   OrderNotFoundError,
@@ -616,9 +617,61 @@ export async function customerConfirmOrder(
     orderId: string;
     expectedVersion: number;
     customerId: string;
+    idempotencyKey?: string;
   },
 ): Promise<{ id: string; status: string; version: number; totalVnd: number }> {
   return tenantDb.withTenant(input.tenantId, async (trx) => {
+    const scope = `customer_confirm:${input.customerId}`;
+    const requestHash = input.idempotencyKey
+      ? createHash('sha256')
+          .update(
+            JSON.stringify({
+              orderId: input.orderId,
+              expectedVersion: input.expectedVersion,
+            }),
+          )
+          .digest('hex')
+      : null;
+
+    if (input.idempotencyKey && requestHash) {
+      const insertedKey = await trx
+        .insertInto('idempotency_keys')
+        .values({
+          tenant_id: input.tenantId,
+          scope,
+          key: input.idempotencyKey,
+          request_hash: requestHash,
+          status_code: null,
+          response_body: null,
+        })
+        .onConflict((oc) =>
+          oc.columns(['tenant_id', 'scope', 'key']).doNothing(),
+        )
+        .returning(['key'])
+        .executeTakeFirst();
+
+      if (!insertedKey) {
+        const existingKey = await trx
+          .selectFrom('idempotency_keys')
+          .select(['request_hash', 'response_body'])
+          .where('scope', '=', scope)
+          .where('key', '=', input.idempotencyKey)
+          .executeTakeFirstOrThrow();
+
+        if (existingKey.request_hash !== requestHash) {
+          throw new IdempotencyKeyMismatchError(
+            'Idempotency-Key reused with different order or version',
+          );
+        }
+        return existingKey.response_body as {
+          id: string;
+          status: string;
+          version: number;
+          totalVnd: number;
+        };
+      }
+    }
+
     const existing = await trx
       .selectFrom('orders')
       .select(['id', 'customer_id'])
@@ -646,12 +699,26 @@ export async function customerConfirmOrder(
       })
       .execute();
 
-    return {
+    const response = {
       id: updated.id,
       status: updated.status,
       version: updated.version,
       totalVnd: updated.total_vnd,
     };
+
+    if (input.idempotencyKey) {
+      await trx
+        .updateTable('idempotency_keys')
+        .set({
+          status_code: 200,
+          response_body: response,
+        })
+        .where('scope', '=', scope)
+        .where('key', '=', input.idempotencyKey)
+        .execute();
+    }
+
+    return response;
   });
 }
 
