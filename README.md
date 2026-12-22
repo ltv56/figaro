@@ -54,7 +54,8 @@ pnpm build
 pnpm db:migrate
 pnpm db:seed
 
-# 4. Run API server (http://127.0.0.1:3000) and React demo UI (http://127.0.0.1:5173)
+# 4. Run API server (http://127.0.0.1:3000) and React sales console UI (http://127.0.0.1:5173)
+#    (Inbox + Chat Simulator + Order Slip, Orders, Products lookup, and Activity Log)
 DEMO_MODE=true pnpm start
 pnpm web:dev
 ```
@@ -80,8 +81,10 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | `POST`         | `/orders/:id/approve`                     | Sales            | Approve with `Idempotency-Key` + `If-Match`, reserve stock in one transaction                      |
 | `POST`         | `/orders/:id/reject` / `cancel`           | Sales / Customer | Reject or cancel (releases reservations in sorted order; customers cannot cancel post-confirm)     |
 | `GET`          | `/orders/:id/audit`                       | Sales            | Append-only audit trail for an order                                                               |
+| `GET`          | `/audit`                                  | Sales, Admin     | Tenant-wide append-only activity log                                                               |
 | `POST`         | `/admin/catalog/import`                   | Admin            | Atomic all-or-nothing CSV import (products, units, prices, aliases, inventory)                     |
 | `PUT`          | `/admin/settings`                         | Admin            | Update tenant settings (column-level `UPDATE (settings)` grant)                                    |
+| `GET`          | `/products`                               | Sales, Admin     | List tenant catalog products with stock and pricing                                                |
 | `GET`          | `/products/search?q=`                     | Sales, Admin     | Inspect live Vietnamese search ranking, alias match type, and pack-spec match                      |
 
 ## Evaluation

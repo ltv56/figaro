@@ -20,7 +20,7 @@ DEMO_MODE=true pnpm start
 pnpm web:dev
 ```
 
-Open `http://127.0.0.1:5173` for the split-screen Customer Chat + Sales Review demo.
+Open `http://127.0.0.1:5173` for the three-column sales console (Inbox, Chat Simulator, Order Slip) plus Orders, Products lookup, and Activity Log views.
 
 ## 2. Quick API Smoke Test (curl)
 
@@ -33,6 +33,14 @@ curl -s "http://127.0.0.1:3000/demo/bootstrap?slug=minh-an" | jq .
 Export `CUST_TOKEN`, `SALES_TOKEN`, and `ADMIN_TOKEN` from the response, then test:
 
 ```bash
+# List catalog products
+curl -s -H "Authorization: Bearer $SALES_TOKEN" \
+  "http://127.0.0.1:3000/products" | jq .
+
+# Tenant-wide activity log
+curl -s -H "Authorization: Bearer $SALES_TOKEN" \
+  "http://127.0.0.1:3000/audit" | jq .
+
 # Search debugger
 curl -s -H "Authorization: Bearer $SALES_TOKEN" \
   "http://127.0.0.1:3000/products/search?q=tc%20den" | jq .
@@ -72,5 +80,5 @@ pnpm eval:search -- --set dev
 pnpm eval:experiments -- --set dev --limit 20
 
 # Held-out test set (run ONCE only after finalizing prompts, thresholds, and human label audit)
-pnpm eval:experiments -- --set test --limit 100
+pnpm eval:experiments -- --set test --runs 3
 ```
