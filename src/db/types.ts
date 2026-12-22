@@ -194,6 +194,17 @@ export interface TenantWebhookSecretsTable {
   updated_at: Timestamp;
 }
 
+export interface UsersTable {
+  id: Generated<string>;
+  tenant_id: string;
+  email: string;
+  password_hash: string;
+  role: string;
+  active: ColumnType<boolean, boolean | undefined>;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
 export interface Database {
   tenants: TenantsTable;
   warehouses: WarehousesTable;
@@ -212,4 +223,5 @@ export interface Database {
   llm_calls: LlmCallsTable;
   idempotency_keys: IdempotencyKeysTable;
   tenant_webhook_secrets: TenantWebhookSecretsTable;
+  users: UsersTable;
 }

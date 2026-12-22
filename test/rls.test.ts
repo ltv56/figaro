@@ -29,6 +29,7 @@ const ALL_TABLES = [
   'llm_calls',
   'idempotency_keys',
   'tenant_webhook_secrets',
+  'users',
 ] as const;
 
 interface SeededIds {
@@ -254,6 +255,17 @@ async function seedTenantFixture(
       request_hash: 'seed-hash',
       status_code: 200,
       response_body: { ok: true },
+    })
+    .execute();
+
+  await ownerDb
+    .insertInto('users')
+    .values({
+      tenant_id: tenantId,
+      email: `sales-${label}@example.local`,
+      password_hash: 'scrypt$00$00',
+      role: 'sales',
+      active: true,
     })
     .execute();
 
