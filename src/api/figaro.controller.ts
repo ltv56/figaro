@@ -29,7 +29,10 @@ import {
   recordStockAdjustment,
   recordStockReceipt,
 } from '../inventory/stock-ledger.js';
-import { getCustomerLedger } from '../ledger/customer-ledger.js';
+import {
+  getCustomerLedger,
+  recordCustomerPayment,
+} from '../ledger/customer-ledger.js';
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
@@ -125,6 +128,11 @@ const StockAdjustmentSchema = z.object({
     .int()
     .refine((v) => v !== 0, 'qtyDelta must be non-zero'),
   reason: z.string().trim().min(1).max(500),
+});
+
+const CustomerPaymentSchema = z.object({
+  amountVnd: z.number().int().positive(),
+  note: z.string().trim().max(500).optional(),
 });
 
 const CsvImportSchema = z.object({
@@ -980,6 +988,29 @@ export class FigaroController {
     return getCustomerLedger(this.rt().tenantDb, {
       tenantId: claims.tenantId,
       customerId,
+    });
+  }
+
+  @Post('customers/:id/payments')
+  @HttpCode(201)
+  async customerPayment(
+    @Param('id') customerId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['accountant', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const parsed = CustomerPaymentSchema.parse(body);
+    return recordCustomerPayment(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      customerId,
+      amountVnd: parsed.amountVnd,
+      idempotencyKey: idempotencyKey.trim(),
+      note: parsed.note,
+      actor: claims.sub,
     });
   }
 

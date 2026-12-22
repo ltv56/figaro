@@ -26,12 +26,15 @@ import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
 import type { Database } from '../src/db/types.js';
-import { getCustomerLedger } from '../src/ledger/customer-ledger.js';
+import {
+  getCustomerLedger,
+  recordCustomerPayment,
+} from '../src/ledger/customer-ledger.js';
 import { approveOrder } from '../src/orders/approve.js';
 import { deliverOrder, shipOrder } from '../src/orders/fulfillment.js';
 import { createManualOrder } from '../src/orders/manual-order.js';
 
-describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledger', () => {
+describe('Customer Ledger & Invariants 10-11: delivery debits, idempotent payments, append-only ledger', () => {
   let container: StartedPostgreSqlContainer;
   let ownerPool: pg.Pool;
   let appPool: pg.Pool;
@@ -45,6 +48,7 @@ describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledg
   let productId: string;
   let unitId: string;
   let unitPrice: number;
+  let accountantToken: string;
   let salesToken: string;
   let warehouseToken: string;
   const jwtSecret = 'test-secret-credit-ledger-32-chars-min!!';
@@ -125,6 +129,7 @@ describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledg
     baseUrl = `http://127.0.0.1:${addr.port}`;
 
     for (const [email, password, role] of [
+      ['acc@minhan.local', 'AccountantPass#1', 'accountant'],
       ['sales@minhan.local', 'SalesPassword#1', 'sales'],
       ['wh@minhan.local', 'WarehousePass#1', 'warehouse'],
     ] as const) {
@@ -142,6 +147,7 @@ describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledg
         ).json()) as { token: string }
       ).token;
 
+    accountantToken = await login('acc@minhan.local', 'AccountantPass#1');
     salesToken = await login('sales@minhan.local', 'SalesPassword#1');
     warehouseToken = await login('wh@minhan.local', 'WarehousePass#1');
   }, 120_000);
@@ -154,8 +160,9 @@ describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledg
     await container?.stop();
   });
 
-  test('1. Delivering an order records a delivery debit; the warehouse cannot read it', async () => {
+  test('1. Delivering an order records a delivery debit; role checks enforce accountant/sales/warehouse boundaries', async () => {
     expect(typeof getCustomerLedger).toBe('function');
+    expect(typeof recordCustomerPayment).toBe('function');
 
     const created = await createManualOrder(tenantDb, {
       tenantId,
@@ -192,7 +199,7 @@ describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledg
     });
     expect(whRes.status).toBe(403);
 
-    // Sales can view ledger (200)
+    // Sales can view ledger (200) but cannot record payment (403)
     const salesLedger = await fetch(
       `${baseUrl}/customers/${customerId}/ledger`,
       { headers: { authorization: `Bearer ${salesToken}` } },
@@ -210,9 +217,70 @@ describe('Customer Ledger & Invariant 11: delivery debits in an append-only ledg
     expect(ledgerBody.entries).toHaveLength(1);
     expect(ledgerBody.entries[0]?.type).toBe('delivery');
     expect(ledgerBody.entries[0]?.orderId).toBe(created.orderId);
+
+    const salesPay = await fetch(
+      `${baseUrl}/customers/${customerId}/payments`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${salesToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-forbid-${randomUUID()}`,
+        },
+        body: JSON.stringify({ amountVnd: 10_000 }),
+      },
+    );
+    expect(salesPay.status).toBe(403);
   });
 
-  test('2. Invariant 11: customer_ledger is append-only (figaro_app cannot UPDATE or DELETE)', async () => {
+  test('2. Invariant 10: 20 parallel identical payment requests create exactly 1 ledger row', async () => {
+    const sharedKey = `bank-tx-${randomUUID()}`;
+    const paymentAmount = unitPrice * 2;
+
+    const responses = await Promise.all(
+      Array.from({ length: 20 }, () =>
+        fetch(`${baseUrl}/customers/${customerId}/payments`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${accountantToken}`,
+            'content-type': 'application/json',
+            'idempotency-key': sharedKey,
+          },
+          body: JSON.stringify({
+            amountVnd: paymentAmount,
+            note: 'CK Vietcombank',
+          }),
+        }),
+      ),
+    );
+
+    for (const r of responses) {
+      expect(r.status).toBe(201);
+    }
+
+    const ledger = await getCustomerLedger(tenantDb, { tenantId, customerId });
+    const paymentEntries = ledger.entries.filter((e) => e.type === 'payment');
+    expect(paymentEntries).toHaveLength(1);
+    expect(paymentEntries[0]?.amountVnd).toBe(-paymentAmount);
+    expect(ledger.balanceVnd).toBe(unitPrice * 4 - paymentAmount);
+
+    // Same key with different amount returns 422
+    const mismatch = await fetch(
+      `${baseUrl}/customers/${customerId}/payments`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${accountantToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': sharedKey,
+        },
+        body: JSON.stringify({ amountVnd: paymentAmount + 1_000 }),
+      },
+    );
+    expect(mismatch.status).toBe(422);
+  });
+
+  test('3. Invariant 11: customer_ledger is append-only (figaro_app cannot UPDATE or DELETE)', async () => {
     const ledger = await getCustomerLedger(tenantDb, { tenantId, customerId });
     const entryId = ledger.entries[0]!.id;
 
