@@ -365,4 +365,89 @@ describe('Staff administration', () => {
     const sales = await tokenOf('sale@minhan.local', 'SalePassword#1');
     expect((await api('GET', '/customers', sales)).status).toBe(403);
   });
+
+  test('a credit limit set by an admin blocks approval until removed', async () => {
+    const admin = await adminToken();
+    const { customers } = (await (
+      await api('GET', '/customers', admin)
+    ).json()) as { customers: { id: string }[] };
+    const customerId = customers[0]!.id;
+    const setLimit = (body: unknown, token = admin, id = customerId) =>
+      api('PUT', `/admin/customers/${id}/credit-limit`, token, body);
+
+    const { rows } = await ownerPool.query<{
+      product_id: string;
+      unit_id: string;
+    }>(
+      `SELECT u.product_id, u.id AS unit_id
+       FROM product_units u
+       JOIN price_list pl ON pl.product_unit_id = u.id
+       JOIN customers c ON c.id = $1 AND c.tier = pl.tier
+       JOIN inventory i ON i.product_id = u.product_id AND i.on_hand > i.reserved + u.base_qty
+       LIMIT 1`,
+      [customerId],
+    );
+    const order = await api(
+      'POST',
+      '/orders',
+      admin,
+      {
+        customerId,
+        lines: [
+          {
+            productId: rows[0]!.product_id,
+            productUnitId: rows[0]!.unit_id,
+            qty: 1,
+          },
+        ],
+      },
+      { 'idempotency-key': 'limit-order' },
+    );
+    const { orderId, version } = (await order.json()) as {
+      orderId: string;
+      version: number;
+    };
+    const approve = (key: string) =>
+      api('POST', `/orders/${orderId}/approve`, admin, undefined, {
+        'idempotency-key': key,
+        'if-match': String(version),
+      });
+
+    const set = await setLimit({ creditLimitVnd: 0 });
+    expect(set.status).toBe(200);
+    expect(await set.json()).toEqual({ customerId, creditLimitVnd: 0 });
+    expect((await approve('limit-blocked')).status).toBe(409);
+
+    expect((await setLimit({ creditLimitVnd: null })).status).toBe(200);
+    expect((await approve('limit-removed')).status).toBe(200);
+
+    const audit = await tenantDb.withTenant(tenantId, (trx) =>
+      trx
+        .selectFrom('audit_events')
+        .select('payload')
+        .where('type', '=', 'customer.credit_limit_set')
+        .orderBy('created_at')
+        .execute(),
+    );
+    expect(audit.map((a) => a.payload)).toEqual([
+      { customerId, before: null, after: 0 },
+      { customerId, before: 0, after: null },
+    ]);
+
+    for (const creditLimitVnd of [-1, 1.5, 1e13, undefined]) {
+      expect((await setLimit({ creditLimitVnd })).status).toBe(400);
+    }
+    const stranger = await ownerPool.query<{ id: string }>(
+      `SELECT id FROM customers WHERE name = 'Other customer'`,
+    );
+    for (const id of [randomUUID(), stranger.rows[0]!.id]) {
+      expect((await setLimit({ creditLimitVnd: 1 }, admin, id)).status).toBe(
+        404,
+      );
+    }
+    const accountant = await tokenOf('acc@minhan.local', 'StaffPassword#1');
+    expect((await setLimit({ creditLimitVnd: 1 }, accountant)).status).toBe(
+      403,
+    );
+  });
 });

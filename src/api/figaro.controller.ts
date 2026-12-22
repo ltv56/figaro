@@ -49,7 +49,7 @@ import {
   salesEditOrderLine,
   salesRejectOrder,
 } from '../orders/sales-actions.js';
-import { listCustomers } from '../tenants/customers.js';
+import { listCustomers, setCreditLimit } from '../tenants/customers.js';
 import { importCatalogCsv } from '../tenants/catalog-import.js';
 import {
   AuthError,
@@ -172,6 +172,10 @@ const MAX_PAYMENT_VND = 1_000_000_000_000;
 const CustomerPaymentSchema = z.object({
   amountVnd: z.number().int().positive().max(MAX_PAYMENT_VND),
   note: z.string().trim().max(500).optional(),
+});
+
+const CreditLimitSchema = z.object({
+  creditLimitVnd: z.number().int().min(0).max(MAX_PAYMENT_VND).nullable(),
 });
 
 const CsvImportSchema = z.object({
@@ -1205,6 +1209,22 @@ export class FigaroController {
       userId: z.string().uuid().parse(userId),
       role: parsed.role,
       active: parsed.active,
+      actor: claims.sub,
+    });
+  }
+
+  @Put('admin/customers/:id/credit-limit')
+  async adminSetCreditLimit(
+    @Param('id') customerId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    const parsed = CreditLimitSchema.parse(body);
+    return setCreditLimit(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      customerId: z.string().uuid().parse(customerId),
+      creditLimitVnd: parsed.creditLimitVnd,
       actor: claims.sub,
     });
   }
