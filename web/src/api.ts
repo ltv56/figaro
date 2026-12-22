@@ -1,3 +1,17 @@
+export interface DemoConversationSummary {
+  id: string;
+  customer_id: string;
+  state: string;
+  bot_paused: boolean;
+  last_processed_seq?: number;
+  lastMessage?: {
+    text: string;
+    direction: string;
+    channel: string;
+    created_at: string;
+  } | null;
+}
+
 export interface DemoBootstrap {
   tenant: {
     id: string;
@@ -11,16 +25,12 @@ export interface DemoBootstrap {
     tier: string;
     channel_user_id: string | null;
   }>;
-  conversations: Array<{
-    id: string;
-    customer_id: string;
-    state: string;
-    bot_paused: boolean;
-  }>;
+  conversations: DemoConversationSummary[];
   tokens: {
     sales: string;
     admin: string;
     customer: string | null;
+    customerByCustomerId?: Record<string, string>;
   };
 }
 
@@ -43,6 +53,7 @@ export interface OrderLineView {
   product_unit_id: string | null;
   unit_name: string | null;
   product_id: string | null;
+  sku?: string | null;
   product_name: string | null;
 }
 
@@ -74,10 +85,27 @@ export interface ConversationStateResponse {
 export interface AuditEventView {
   id: string;
   order_id: string | null;
+  customer_name?: string | null;
   actor: string;
   type: string;
   payload: Record<string, unknown>;
   created_at: string;
+}
+
+export interface CatalogUnitView {
+  id: string;
+  unitName: string;
+  baseQty: number;
+  isDefault: boolean;
+  pricesByTier: Record<string, number>;
+}
+
+export interface CatalogProductView {
+  id: string;
+  sku: string;
+  name: string;
+  category: string | null;
+  units: CatalogUnitView[];
 }
 
 export interface SearchCandidateView {
@@ -93,6 +121,38 @@ export interface SearchCandidateView {
     baseQty: number;
     isDefault: boolean;
   }>;
+}
+
+export interface ShortfallItem {
+  productId: string;
+  warehouseId: string;
+  requestedQty: number;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly title: string;
+  readonly detail: string;
+  readonly shortfalls?: ShortfallItem[];
+  readonly latestOrder?: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    title: string,
+    detail: string,
+    extra?: {
+      shortfalls?: ShortfallItem[];
+      latestOrder?: Record<string, unknown>;
+    },
+  ) {
+    super(detail);
+    this.name = 'ApiError';
+    this.status = status;
+    this.title = title;
+    this.detail = detail;
+    this.shortfalls = extra?.shortfalls;
+    this.latestOrder = extra?.latestOrder;
+  }
 }
 
 const API_BASE = '/api';
@@ -124,13 +184,22 @@ export async function apiRequest<T>(
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
+    const title =
+      typeof data['title'] === 'string' ? data['title'] : `HTTP ${res.status}`;
     const detail =
       typeof data['detail'] === 'string'
         ? data['detail']
         : typeof data['message'] === 'string'
           ? data['message']
           : `HTTP ${res.status}`;
-    throw new Error(`[${res.status}] ${detail}`);
+    const shortfalls = Array.isArray(data['shortfalls'])
+      ? (data['shortfalls'] as ShortfallItem[])
+      : undefined;
+    const latestOrder =
+      typeof data['latestOrder'] === 'object' && data['latestOrder'] !== null
+        ? (data['latestOrder'] as Record<string, unknown>)
+        : undefined;
+    throw new ApiError(res.status, title, detail, { shortfalls, latestOrder });
   }
   return data as T;
 }

@@ -161,13 +161,66 @@ export class FigaroController {
         .execute();
       const conversations = await trx
         .selectFrom('conversations')
-        .select(['id', 'customer_id', 'state', 'bot_paused'])
+        .select([
+          'id',
+          'customer_id',
+          'state',
+          'bot_paused',
+          'last_processed_seq',
+        ])
         .orderBy('updated_at', 'desc')
         .execute();
-      return { tenant, customers, conversations };
+      const convIds = conversations.map((c) => c.id);
+      const lastMsgRows =
+        convIds.length > 0
+          ? await sql<{
+              conversation_id: string;
+              text: string;
+              direction: string;
+              channel: string;
+              created_at: Date;
+            }>`
+              SELECT DISTINCT ON (conversation_id)
+                conversation_id, text, direction, channel, created_at
+              FROM messages
+              WHERE conversation_id = ANY(${convIds}::uuid[])
+              ORDER BY conversation_id, seq DESC
+            `.execute(trx)
+          : { rows: [] };
+      const lastMsgByConv = new Map(
+        lastMsgRows.rows.map((r) => [
+          r.conversation_id,
+          {
+            text: r.text,
+            direction: r.direction,
+            channel: r.channel,
+            created_at: r.created_at,
+          },
+        ]),
+      );
+      return {
+        tenant,
+        customers,
+        conversations: conversations.map((c) => ({
+          ...c,
+          lastMessage: lastMsgByConv.get(c.id) ?? null,
+        })),
+      };
     });
 
     const firstCust = data.customers[0];
+    const customerByCustomerId: Record<string, string> = {};
+    for (const c of data.customers) {
+      customerByCustomerId[c.id] = signToken(
+        {
+          sub: `customer:${c.id}`,
+          tenantId,
+          role: 'customer',
+          customerId: c.id,
+        },
+        { secret: this.secret() },
+      );
+    }
     return {
       tenant: data.tenant,
       customers: data.customers,
@@ -182,16 +235,9 @@ export class FigaroController {
           { secret: this.secret() },
         ),
         customer: firstCust
-          ? signToken(
-              {
-                sub: `customer:${firstCust.id}`,
-                tenantId,
-                role: 'customer',
-                customerId: firstCust.id,
-              },
-              { secret: this.secret() },
-            )
+          ? (customerByCustomerId[firstCust.id] ?? null)
           : null,
+        customerByCustomerId,
       },
     };
   }
@@ -414,6 +460,7 @@ export class FigaroController {
               'product_units.id as product_unit_id',
               'product_units.unit_name',
               'products.id as product_id',
+              'products.sku',
               'products.name as product_name',
             ])
             .where('order_lines.order_id', '=', latestOrder.id)
@@ -742,6 +789,34 @@ export class FigaroController {
     return { events };
   }
 
+  @Get('audit')
+  async tenantAudit(@Headers('authorization') authHeader: string | undefined) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    const events = await this.rt().tenantDb.withTenant(claims.tenantId, (trx) =>
+      trx
+        .selectFrom('audit_events')
+        .leftJoin('orders', 'orders.id', 'audit_events.order_id')
+        .leftJoin('customers', 'customers.id', 'orders.customer_id')
+        .select([
+          'audit_events.id',
+          'audit_events.order_id',
+          'audit_events.actor',
+          'audit_events.type',
+          'audit_events.payload',
+          'audit_events.created_at',
+          'customers.name as customer_name',
+        ])
+        .orderBy('audit_events.created_at', 'desc')
+        .limit(100)
+        .execute(),
+    );
+    return { events };
+  }
+
   @Post('admin/catalog/import')
   @HttpCode(200)
   async adminCatalogImport(
@@ -819,6 +894,91 @@ export class FigaroController {
 
       return { settings: merged };
     });
+  }
+
+  @Get('products')
+  async listProducts(@Headers('authorization') authHeader: string | undefined) {
+    const claims = extractAuthClaims(
+      authHeader,
+      ['sales', 'admin'],
+      this.secret(),
+    );
+    const products = await this.rt().tenantDb.withTenant(
+      claims.tenantId,
+      async (trx) => {
+        const rows = await trx
+          .selectFrom('products')
+          .select(['id', 'sku', 'name', 'category'])
+          .where('active', '=', true)
+          .orderBy('name', 'asc')
+          .execute();
+        if (rows.length === 0) return [];
+
+        const productIds = rows.map((r) => r.id);
+        const units = await trx
+          .selectFrom('product_units')
+          .select(['id', 'product_id', 'unit_name', 'base_qty', 'is_default'])
+          .where('product_id', 'in', productIds)
+          .orderBy('is_default', 'desc')
+          .orderBy('base_qty', 'asc')
+          .execute();
+
+        const unitIds = units.map((u) => u.id);
+        const priceRows =
+          unitIds.length > 0
+            ? await sql<{
+                product_unit_id: string;
+                tier: string;
+                price_vnd: number;
+              }>`
+                SELECT DISTINCT ON (product_unit_id, tier)
+                  product_unit_id, tier, price_vnd
+                FROM price_list
+                WHERE product_unit_id = ANY(${unitIds}::uuid[])
+                  AND valid_from <= now()
+                ORDER BY product_unit_id, tier, valid_from DESC
+              `.execute(trx)
+            : { rows: [] };
+
+        const pricesByUnit = new Map<string, Record<string, number>>();
+        for (const pr of priceRows.rows) {
+          const map = pricesByUnit.get(pr.product_unit_id) ?? {};
+          map[pr.tier] = pr.price_vnd;
+          pricesByUnit.set(pr.product_unit_id, map);
+        }
+
+        const unitsByProduct = new Map<
+          string,
+          Array<{
+            id: string;
+            unitName: string;
+            baseQty: number;
+            isDefault: boolean;
+            pricesByTier: Record<string, number>;
+          }>
+        >();
+        for (const u of units) {
+          const list = unitsByProduct.get(u.product_id) ?? [];
+          list.push({
+            id: u.id,
+            unitName: u.unit_name,
+            baseQty: u.base_qty,
+            isDefault: u.is_default,
+            pricesByTier: pricesByUnit.get(u.id) ?? {},
+          });
+          unitsByProduct.set(u.product_id, list);
+        }
+
+        return rows.map((p) => ({
+          id: p.id,
+          sku: p.sku,
+          name: p.name,
+          category: p.category,
+          units: unitsByProduct.get(p.id) ?? [],
+        }));
+      },
+    );
+    return { products };
   }
 
   @Get('products/search')
