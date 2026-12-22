@@ -95,7 +95,7 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | `GET`          | `/audit`                                  | Sales, Admin             | Tenant-wide append-only activity log                                                               |
 | `POST`         | `/admin/catalog/import`                   | Admin                    | Atomic all-or-nothing CSV import (products, units, prices, aliases, inventory)                     |
 | `PUT`          | `/admin/settings`                         | Admin                    | Update tenant settings including `ai_enabled` toggle (column-level `UPDATE (settings)` grant)      |
-| `GET`          | `/products`                               | Sales, Admin             | List tenant catalog products with stock and pricing                                                |
+| `GET`          | `/products`                               | Sales, Admin             | List active products with units and prices by tier                                                 |
 | `GET`          | `/products/search?q=`                     | Sales, Admin             | Inspect live Vietnamese search ranking, alias match type, and pack-spec match                      |
 
 ## Evaluation
