@@ -6,7 +6,7 @@ import {
   PostgreSqlContainer,
   type StartedPostgreSqlContainer,
 } from '@testcontainers/postgresql';
-import { Kysely, PostgresDialect } from 'kysely';
+import { Kysely, PostgresDialect, sql } from 'kysely';
 import type pg from 'pg';
 import type { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
@@ -26,12 +26,20 @@ import { createAppPool, createOwnerPool } from '../src/db/pool.js';
 import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
 import type { Database } from '../src/db/types.js';
+import {
+  recordStockAdjustment,
+  recordStockReceipt,
+} from '../src/inventory/stock-ledger.js';
 import { approveOrder } from '../src/orders/approve.js';
 import { cancelOrder } from '../src/orders/cancel.js';
-import { shipOrder } from '../src/orders/fulfillment.js';
+import {
+  deliverOrder,
+  returnOrder,
+  shipOrder,
+} from '../src/orders/fulfillment.js';
 import { createManualOrder } from '../src/orders/manual-order.js';
 
-describe('Fulfillment & Invariant 7: an order ships once', () => {
+describe('Fulfillment & Invariants 7-8: ship, deliver, return, and stock ledger consistency', () => {
   let container: StartedPostgreSqlContainer;
   let ownerPool: pg.Pool;
   let appPool: pg.Pool;
@@ -44,6 +52,7 @@ describe('Fulfillment & Invariant 7: an order ships once', () => {
   let warehouseId: string;
   let customerId: string;
   let products: Array<{ productId: string; unitId: string; baseQty: number }>;
+  let warehouseToken: string;
   let salesToken: string;
   const jwtSecret = 'test-secret-fulfillment-32-chars-min!!';
 
@@ -127,10 +136,30 @@ describe('Fulfillment & Invariant 7: an order ships once', () => {
 
     await createUser(tenantDb, {
       tenantId,
+      email: 'wh@minhan.local',
+      password: 'WarehousePassword#1',
+      role: 'warehouse',
+    });
+    await createUser(tenantDb, {
+      tenantId,
       email: 'sales@minhan.local',
       password: 'SalesPassword#1',
       role: 'sales',
     });
+
+    warehouseToken = (
+      (await (
+        await fetch(`${baseUrl}/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            tenantSlug: 'minh-an',
+            email: 'wh@minhan.local',
+            password: 'WarehousePassword#1',
+          }),
+        })
+      ).json()) as { token: string }
+    ).token;
 
     salesToken = (
       (await (
@@ -233,6 +262,19 @@ describe('Fulfillment & Invariant 7: an order ships once', () => {
       body: JSON.stringify({ reason: 'too late' }),
     });
     expect(cancelRes.status).toBe(409);
+
+    // Deliver over HTTP succeeds
+    const deliverRes = await fetch(`${baseUrl}/orders/${orderId}/deliver`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'idempotency-key': `del-${randomUUID()}`,
+        'if-match': String(version + 1),
+      },
+    });
+    expect(deliverRes.status).toBe(200);
+    const delBody = (await deliverRes.json()) as { status: string };
+    expect(delBody.status).toBe('delivered');
   });
 
   test('2. Invariant 7b: concurrent ship vs cancel on same confirmed order lets exactly one win', async () => {
@@ -260,6 +302,103 @@ describe('Fulfillment & Invariant 7: an order ships once', () => {
         (r) => r.status === 'fulfilled',
       );
       expect(winners).toHaveLength(1);
+    }
+  });
+
+  test('3. Invariant 8: randomized receipts, ships, returns, and adjustments keep SUM(stock_movements.qty) === inventory.on_hand', async () => {
+    // Ship and return one order via HTTP
+    const { orderId, version } = await createAndApproveOrder(2, 4);
+    const shipHttp = await fetch(`${baseUrl}/orders/${orderId}/ship`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'idempotency-key': `http-ship-${randomUUID()}`,
+        'if-match': String(version),
+      },
+    });
+    expect(shipHttp.status).toBe(200);
+
+    const returnHttp = await fetch(`${baseUrl}/orders/${orderId}/return`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `http-ret-${randomUUID()}`,
+        'if-match': String(version + 1),
+      },
+      body: JSON.stringify({ reason: 'khách không nhận được hàng' }),
+    });
+    expect(returnHttp.status).toBe(200);
+    const retBody = (await returnHttp.json()) as { status: string };
+    expect(retBody.status).toBe('returned');
+
+    // Mix receipts, adjustments, ships, delivers, returns across all 3 products
+    for (let i = 0; i < 6; i += 1) {
+      const idx = i % 3;
+      const p = products[idx]!;
+      await recordStockReceipt(tenantDb, {
+        tenantId,
+        productId: p.productId,
+        qty: 10 + i,
+        reason: `batch ${i}`,
+        idempotencyKey: `rnd-rec-${i}-${randomUUID()}`,
+        actor: 'wh:rnd',
+      });
+      await recordStockAdjustment(tenantDb, {
+        tenantId,
+        productId: p.productId,
+        qtyDelta: i % 2 === 0 ? -3 : 2,
+        reason: `audit ${i}`,
+        idempotencyKey: `rnd-adj-${i}-${randomUUID()}`,
+        actor: 'wh:rnd',
+      });
+      const ord = await createAndApproveOrder(idx, 2);
+      const shipped = await shipOrder(tenantDb, {
+        tenantId,
+        orderId: ord.orderId,
+        expectedVersion: ord.version,
+        idempotencyKey: `rnd-ship-${i}-${randomUUID()}`,
+        actor: 'wh:rnd',
+      });
+      if (i % 2 === 0) {
+        await deliverOrder(tenantDb, {
+          tenantId,
+          orderId: ord.orderId,
+          expectedVersion: shipped.version,
+          idempotencyKey: `rnd-del-${i}-${randomUUID()}`,
+          actor: 'wh:rnd',
+        });
+      } else {
+        await returnOrder(tenantDb, {
+          tenantId,
+          orderId: ord.orderId,
+          expectedVersion: shipped.version,
+          idempotencyKey: `rnd-ret-${i}-${randomUUID()}`,
+          actor: 'wh:rnd',
+          reason: 'giao hỏng',
+        });
+      }
+    }
+
+    // Verify Invariant 8 across EVERY product in the warehouse
+    const check = await tenantDb.withTenant(tenantId, (trx) =>
+      sql<{ product_id: string; on_hand: number; ledger_sum: number }>`
+        SELECT
+          i.product_id,
+          i.on_hand,
+          COALESCE(SUM(m.qty), 0)::bigint AS ledger_sum
+        FROM inventory i
+        LEFT JOIN stock_movements m
+          ON m.tenant_id = i.tenant_id
+         AND m.product_id = i.product_id
+         AND m.warehouse_id = i.warehouse_id
+        WHERE i.warehouse_id = ${warehouseId}::uuid
+        GROUP BY i.product_id, i.on_hand
+      `.execute(trx),
+    );
+    expect(check.rows.length).toBeGreaterThan(0);
+    for (const row of check.rows) {
+      expect(row.ledger_sum).toBe(row.on_hand);
     }
   });
 });

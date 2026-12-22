@@ -6,7 +6,7 @@ import { OrderConflictError, transitionOrderStatus } from './state-machine.js';
 
 export interface FulfillmentResult {
   orderId: string;
-  status: 'shipping';
+  status: 'shipping' | 'delivered' | 'returned';
   version: number;
   totalVnd: number;
   itemsMoved: number;
@@ -145,6 +145,220 @@ export async function shipOrder(
       version: updated.version,
       totalVnd: updated.total_vnd,
       itemsMoved: reservations.length,
+    };
+
+    await trx
+      .updateTable('idempotency_keys')
+      .set({ status_code: 200, response_body: responsePayload })
+      .where('scope', '=', scope)
+      .where('key', '=', input.idempotencyKey)
+      .execute();
+
+    return { ...responsePayload, replayed: false };
+  });
+}
+
+export async function deliverOrder(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    orderId: string;
+    expectedVersion: number;
+    idempotencyKey: string;
+    actor: string;
+  },
+): Promise<FulfillmentResult> {
+  const scope = `deliver:${input.actor}`;
+  const requestHash = hashFulfillmentPayload({
+    orderId: input.orderId,
+    expectedVersion: input.expectedVersion,
+  });
+
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    const claimed = await trx
+      .insertInto('idempotency_keys')
+      .values({
+        tenant_id: input.tenantId,
+        scope,
+        key: input.idempotencyKey,
+        request_hash: requestHash,
+        status_code: null,
+        response_body: null,
+      })
+      .onConflict((oc) => oc.columns(['tenant_id', 'scope', 'key']).doNothing())
+      .returning(['key'])
+      .executeTakeFirst();
+
+    if (!claimed) {
+      const existing = await trx
+        .selectFrom('idempotency_keys')
+        .select(['request_hash', 'response_body'])
+        .where('scope', '=', scope)
+        .where('key', '=', input.idempotencyKey)
+        .executeTakeFirstOrThrow();
+      if (existing.request_hash !== requestHash) {
+        throw new IdempotencyKeyMismatchError(
+          `Idempotency-Key "${input.idempotencyKey}" already used with a different request payload`,
+        );
+      }
+      return {
+        ...(existing.response_body as Omit<FulfillmentResult, 'replayed'>),
+        replayed: true,
+      };
+    }
+
+    const updated = await transitionOrderStatus(trx, {
+      orderId: input.orderId,
+      from: 'shipping',
+      to: 'delivered',
+      expectedVersion: input.expectedVersion,
+    });
+
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: updated.id,
+        actor: input.actor,
+        type: 'order.delivered',
+        payload: {
+          version: updated.version,
+          totalVnd: updated.total_vnd,
+        },
+      })
+      .execute();
+
+    const responsePayload: Omit<FulfillmentResult, 'replayed'> = {
+      orderId: updated.id,
+      status: 'delivered',
+      version: updated.version,
+      totalVnd: updated.total_vnd,
+      itemsMoved: 0,
+    };
+
+    await trx
+      .updateTable('idempotency_keys')
+      .set({ status_code: 200, response_body: responsePayload })
+      .where('scope', '=', scope)
+      .where('key', '=', input.idempotencyKey)
+      .execute();
+
+    return { ...responsePayload, replayed: false };
+  });
+}
+
+export async function returnOrder(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    orderId: string;
+    expectedVersion: number;
+    idempotencyKey: string;
+    actor: string;
+    reason?: string;
+  },
+): Promise<FulfillmentResult> {
+  const scope = `return:${input.actor}`;
+  const cleanReason = input.reason?.trim() || null;
+  const requestHash = hashFulfillmentPayload({
+    orderId: input.orderId,
+    expectedVersion: input.expectedVersion,
+    reason: cleanReason,
+  });
+
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    const claimed = await trx
+      .insertInto('idempotency_keys')
+      .values({
+        tenant_id: input.tenantId,
+        scope,
+        key: input.idempotencyKey,
+        request_hash: requestHash,
+        status_code: null,
+        response_body: null,
+      })
+      .onConflict((oc) => oc.columns(['tenant_id', 'scope', 'key']).doNothing())
+      .returning(['key'])
+      .executeTakeFirst();
+
+    if (!claimed) {
+      const existing = await trx
+        .selectFrom('idempotency_keys')
+        .select(['request_hash', 'response_body'])
+        .where('scope', '=', scope)
+        .where('key', '=', input.idempotencyKey)
+        .executeTakeFirstOrThrow();
+      if (existing.request_hash !== requestHash) {
+        throw new IdempotencyKeyMismatchError(
+          `Idempotency-Key "${input.idempotencyKey}" already used with a different request payload`,
+        );
+      }
+      return {
+        ...(existing.response_body as Omit<FulfillmentResult, 'replayed'>),
+        replayed: true,
+      };
+    }
+
+    const updated = await transitionOrderStatus(trx, {
+      orderId: input.orderId,
+      from: 'shipping',
+      to: 'returned',
+      expectedVersion: input.expectedVersion,
+    });
+
+    const shippedItems = await trx
+      .selectFrom('stock_reservations')
+      .select(['product_id', 'warehouse_id', 'qty'])
+      .where('order_id', '=', updated.id)
+      .where('closed_reason', '=', 'shipped')
+      .orderBy('product_id', 'asc')
+      .orderBy('warehouse_id', 'asc')
+      .execute();
+
+    for (const r of shippedItems) {
+      await sql`
+        UPDATE inventory
+        SET on_hand = on_hand + ${r.qty}
+        WHERE product_id = ${r.product_id}::uuid
+          AND warehouse_id = ${r.warehouse_id}::uuid
+      `.execute(trx);
+
+      await trx
+        .insertInto('stock_movements')
+        .values({
+          tenant_id: input.tenantId,
+          product_id: r.product_id,
+          warehouse_id: r.warehouse_id,
+          qty: r.qty,
+          type: 'return',
+          order_id: updated.id,
+          reason: cleanReason,
+          actor: input.actor,
+        })
+        .execute();
+    }
+
+    await trx
+      .insertInto('audit_events')
+      .values({
+        tenant_id: input.tenantId,
+        order_id: updated.id,
+        actor: input.actor,
+        type: 'order.returned',
+        payload: {
+          version: updated.version,
+          itemsMoved: shippedItems.length,
+          reason: cleanReason,
+        },
+      })
+      .execute();
+
+    const responsePayload: Omit<FulfillmentResult, 'replayed'> = {
+      orderId: updated.id,
+      status: 'returned',
+      version: updated.version,
+      totalVnd: updated.total_vnd,
+      itemsMoved: shippedItems.length,
     };
 
     await trx

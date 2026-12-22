@@ -32,7 +32,7 @@ import {
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
-import { shipOrder } from '../orders/fulfillment.js';
+import { deliverOrder, returnOrder, shipOrder } from '../orders/fulfillment.js';
 import { createManualOrder } from '../orders/manual-order.js';
 import {
   salesEditOrderLine,
@@ -816,6 +816,53 @@ export class FigaroController {
       expectedVersion,
       idempotencyKey: idempotencyKey.trim(),
       actor: claims.sub,
+    });
+  }
+
+  @Post('orders/:id/deliver')
+  @HttpCode(200)
+  async deliver(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const expectedVersion = parseIfMatch(ifMatch);
+    return deliverOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+    });
+  }
+
+  @Post('orders/:id/return')
+  @HttpCode(200)
+  async returnShippedOrder(
+    @Param('id') orderId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Headers('if-match') ifMatch: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const expectedVersion = parseIfMatch(ifMatch);
+    const parsed = CancelSchema.parse(body ?? {});
+    return returnOrder(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      orderId,
+      expectedVersion,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+      reason: parsed.reason,
     });
   }
 
