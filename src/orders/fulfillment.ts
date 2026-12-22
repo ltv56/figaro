@@ -214,6 +214,25 @@ export async function deliverOrder(
       expectedVersion: input.expectedVersion,
     });
 
+    if (updated.total_vnd > 0) {
+      await trx
+        .insertInto('customer_ledger')
+        .values({
+          tenant_id: input.tenantId,
+          customer_id: updated.customer_id,
+          amount_vnd: updated.total_vnd,
+          type: 'delivery',
+          order_id: updated.id,
+          idempotency_key: `delivery:${updated.id}`,
+          note: null,
+          actor: input.actor,
+        })
+        .onConflict((oc) =>
+          oc.columns(['tenant_id', 'idempotency_key']).doNothing(),
+        )
+        .execute();
+    }
+
     await trx
       .insertInto('audit_events')
       .values({

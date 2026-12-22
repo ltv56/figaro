@@ -31,6 +31,7 @@ const ALL_TABLES = [
   'tenant_webhook_secrets',
   'users',
   'stock_movements',
+  'customer_ledger',
 ] as const;
 
 interface SeededIds {
@@ -280,6 +281,20 @@ async function seedTenantFixture(
       type: 'opening',
       order_id: null,
       reason: 'seed',
+      actor: 'system',
+    })
+    .execute();
+
+  await ownerDb
+    .insertInto('customer_ledger')
+    .values({
+      tenant_id: tenantId,
+      customer_id: customerId,
+      amount_vnd: 225_000,
+      type: 'opening',
+      order_id: orderId,
+      idempotency_key: `seed-ledger-${label}`,
+      note: 'seed',
       actor: 'system',
     })
     .execute();

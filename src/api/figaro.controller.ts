@@ -29,6 +29,10 @@ import {
   recordStockAdjustment,
   recordStockReceipt,
 } from '../inventory/stock-ledger.js';
+import {
+  getCustomerLedger,
+  recordCustomerPayment,
+} from '../ledger/customer-ledger.js';
 import { searchProducts } from '../matching/search.js';
 import { approveOrder } from '../orders/approve.js';
 import { cancelOrder } from '../orders/cancel.js';
@@ -101,6 +105,11 @@ const EditLineSchema = z.object({
   qty: z.number().int().positive(),
 });
 
+const ApproveSchema = z.object({
+  overrideCreditLimit: z.boolean().optional(),
+  overrideReason: z.string().trim().max(500).optional(),
+});
+
 const RejectSchema = z.object({
   reason: z.string().trim().min(1).max(500),
 });
@@ -124,6 +133,11 @@ const StockAdjustmentSchema = z.object({
     .int()
     .refine((v) => v !== 0, 'qtyDelta must be non-zero'),
   reason: z.string().trim().min(1).max(500),
+});
+
+const CustomerPaymentSchema = z.object({
+  amountVnd: z.number().int().positive(),
+  note: z.string().trim().max(500).optional(),
 });
 
 const CsvImportSchema = z.object({
@@ -774,6 +788,7 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
+    @Body() body?: unknown,
   ) {
     const claims = await this.authenticate(authHeader, ['sales', 'admin']);
     this.rateLimit(
@@ -785,6 +800,7 @@ export class FigaroController {
       throw new BadRequestException('Missing Idempotency-Key header');
     }
     const expectedVersion = parseIfMatch(ifMatch);
+    const parsed = ApproveSchema.parse(body ?? {});
     const rt = this.rt();
 
     return approveOrder(rt.tenantDb, {
@@ -793,6 +809,9 @@ export class FigaroController {
       expectedVersion,
       idempotencyKey: idempotencyKey.trim(),
       actor: claims.sub,
+      actorRole: claims.role as 'sales' | 'admin',
+      overrideCreditLimit: parsed.overrideCreditLimit,
+      overrideReason: parsed.overrideReason,
       boss: rt.boss,
     });
   }
@@ -964,6 +983,45 @@ export class FigaroController {
         .execute(),
     );
     return { events };
+  }
+
+  @Get('customers/:id/ledger')
+  async customerLedger(
+    @Param('id') customerId: string,
+    @Headers('authorization') authHeader: string | undefined,
+  ) {
+    const claims = await this.authenticate(authHeader, [
+      'accountant',
+      'sales',
+      'admin',
+    ]);
+    return getCustomerLedger(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      customerId,
+    });
+  }
+
+  @Post('customers/:id/payments')
+  @HttpCode(201)
+  async customerPayment(
+    @Param('id') customerId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['accountant', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const parsed = CustomerPaymentSchema.parse(body);
+    return recordCustomerPayment(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      customerId,
+      amountVnd: parsed.amountVnd,
+      idempotencyKey: idempotencyKey.trim(),
+      note: parsed.note,
+      actor: claims.sub,
+    });
   }
 
   @Post('stock/receipts')

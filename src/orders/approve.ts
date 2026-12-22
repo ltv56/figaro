@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { sql } from 'kysely';
 import { fromKysely, type PgBoss } from 'pg-boss';
+import { AuthError } from '../api/auth.js';
 import { NOTIFY_CUSTOMER_QUEUE } from '../conversation/queue.js';
 import type { TenantDb } from '../db/tenant-db.js';
+import { InvalidOrderEditError } from './sales-actions.js';
 import {
   advanceConversationLastProcessedSeq,
   OrderConflictError,
@@ -34,12 +36,35 @@ export class InsufficientStockError extends Error {
   }
 }
 
+export interface CreditLimitDetails {
+  customerId: string;
+  currentDebtVnd: number;
+  committedOrdersVnd: number;
+  orderTotalVnd: number;
+  projectedExposureVnd: number;
+  creditLimitVnd: number;
+}
+
+export class CreditLimitExceededError extends Error {
+  public readonly statusCode = 409;
+  constructor(
+    message: string,
+    public readonly details: CreditLimitDetails,
+  ) {
+    super(message);
+    this.name = 'CreditLimitExceededError';
+  }
+}
+
 export interface ApproveOrderInput {
   tenantId: string;
   orderId: string;
   expectedVersion: number;
   idempotencyKey: string;
   actor: string;
+  actorRole?: 'sales' | 'admin';
+  overrideCreditLimit?: boolean;
+  overrideReason?: string;
   boss?: PgBoss;
 }
 
@@ -52,9 +77,21 @@ export interface ApproveOrderResult {
   replayed: boolean;
 }
 
-function hashApproveRequest(orderId: string, expectedVersion: number): string {
+function hashApproveRequest(
+  orderId: string,
+  expectedVersion: number,
+  overrideCreditLimit: boolean,
+  overrideReason: string | null,
+): string {
   return createHash('sha256')
-    .update(JSON.stringify({ orderId, expectedVersion }))
+    .update(
+      JSON.stringify({
+        orderId,
+        expectedVersion,
+        overrideCreditLimit,
+        overrideReason,
+      }),
+    )
     .digest('hex');
 }
 
@@ -63,7 +100,14 @@ export async function approveOrder(
   input: ApproveOrderInput,
 ): Promise<ApproveOrderResult> {
   const scope = `approve:${input.actor}`;
-  const requestHash = hashApproveRequest(input.orderId, input.expectedVersion);
+  const overrideCreditLimit = Boolean(input.overrideCreditLimit);
+  const overrideReason = input.overrideReason?.trim() || null;
+  const requestHash = hashApproveRequest(
+    input.orderId,
+    input.expectedVersion,
+    overrideCreditLimit,
+    overrideReason,
+  );
 
   return tenantDb.withTenant(input.tenantId, async (trx) => {
     // 1. Claim idempotency key first (Postgres blocks concurrent identical keys until first txn commits/rolls back)
@@ -105,7 +149,7 @@ export async function approveOrder(
       };
     }
 
-    // 2. Transition order status FIRST (before locking inventory so losing concurrent approvers never touch stock)
+    // 2. Transition order status FIRST (before locking customer/inventory so losing concurrent approvers never touch stock)
     const updatedOrder = await transitionOrderStatus(trx, {
       orderId: input.orderId,
       from: 'awaiting_review',
@@ -116,6 +160,73 @@ export async function approveOrder(
       trx,
       updatedOrder.conversation_id,
     );
+
+    // 2b. Enforce customer credit limit under FOR UPDATE row lock (lock order: idempotency -> order -> customer -> inventory)
+    let creditLimitOverride: {
+      reason: string;
+      projectedExposureVnd: number;
+      creditLimitVnd: number;
+    } | null = null;
+    const customerRow = await trx
+      .selectFrom('customers')
+      .select(['id', 'credit_limit_vnd'])
+      .where('id', '=', updatedOrder.customer_id)
+      .forUpdate()
+      .executeTakeFirstOrThrow();
+
+    if (customerRow.credit_limit_vnd !== null) {
+      const debtRes = await sql<{ current_debt: number }>`
+        SELECT COALESCE(SUM(amount_vnd), 0)::bigint AS current_debt
+        FROM customer_ledger
+        WHERE customer_id = ${updatedOrder.customer_id}::uuid
+      `.execute(trx);
+      const currentDebtVnd = debtRes.rows[0]?.current_debt ?? 0;
+
+      const committedRes = await sql<{ committed: number }>`
+        SELECT COALESCE(SUM(total_vnd), 0)::bigint AS committed
+        FROM orders
+        WHERE customer_id = ${updatedOrder.customer_id}::uuid
+          AND status IN ('confirmed', 'shipping')
+          AND id <> ${updatedOrder.id}::uuid
+      `.execute(trx);
+      const committedOrdersVnd = committedRes.rows[0]?.committed ?? 0;
+
+      const projectedExposureVnd =
+        currentDebtVnd + committedOrdersVnd + updatedOrder.total_vnd;
+
+      if (projectedExposureVnd > customerRow.credit_limit_vnd) {
+        if (overrideCreditLimit) {
+          if (input.actorRole !== 'admin') {
+            throw new AuthError(
+              403,
+              'Only admin can override customer credit limit',
+            );
+          }
+          if (!overrideReason) {
+            throw new InvalidOrderEditError(
+              'overrideReason is required when overriding credit limit',
+            );
+          }
+          creditLimitOverride = {
+            reason: overrideReason,
+            projectedExposureVnd,
+            creditLimitVnd: customerRow.credit_limit_vnd,
+          };
+        } else {
+          throw new CreditLimitExceededError(
+            `Customer credit limit exceeded: projected ${projectedExposureVnd} VND > limit ${customerRow.credit_limit_vnd} VND`,
+            {
+              customerId: updatedOrder.customer_id,
+              currentDebtVnd,
+              committedOrdersVnd,
+              orderTotalVnd: updatedOrder.total_vnd,
+              projectedExposureVnd,
+              creditLimitVnd: customerRow.credit_limit_vnd,
+            },
+          );
+        }
+      }
+    }
 
     // 3. Convert lines to base units, aggregate by (product_id, warehouse_id), sort deterministically
     const defaultWh = await trx
@@ -236,6 +347,7 @@ export async function approveOrder(
           version: updatedOrder.version,
           totalVnd: updatedOrder.total_vnd,
           reservedItems: sortedItems,
+          ...(creditLimitOverride ? { creditLimitOverride } : {}),
         },
       })
       .execute();

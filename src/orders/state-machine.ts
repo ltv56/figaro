@@ -84,6 +84,7 @@ export async function transitionOrderStatus(
 ): Promise<{
   id: string;
   conversation_id: string | null;
+  customer_id: string;
   status: string;
   version: number;
   total_vnd: number;
@@ -113,7 +114,14 @@ export async function transitionOrderStatus(
   }
 
   const updated = await query
-    .returning(['id', 'conversation_id', 'status', 'version', 'total_vnd'])
+    .returning([
+      'id',
+      'conversation_id',
+      'customer_id',
+      'status',
+      'version',
+      'total_vnd',
+    ])
     .executeTakeFirst();
 
   if (updated) {
