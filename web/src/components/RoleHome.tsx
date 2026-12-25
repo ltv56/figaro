@@ -16,6 +16,7 @@ import {
   formatDateTime,
   formatTime,
   formatVnd,
+  movementLabel,
   shortOrderId,
 } from '../format';
 import { PlusIcon, RefreshIcon } from './Icons';
@@ -360,7 +361,7 @@ export function RoleHome({
               <div>
                 <strong>{mv.productName}</strong>
                 <div className="v2-mut">
-                  {mv.type} · {formatDateTime(mv.createdAt)}
+                  {movementLabel(mv.type)} · {formatDateTime(mv.createdAt)}
                 </div>
               </div>
               <strong className="num">

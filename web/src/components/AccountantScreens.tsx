@@ -6,7 +6,12 @@ import {
   type CustomerListItem,
   type StaffRole,
 } from '../api';
-import { formatDateTime, formatVnd, tierLabel } from '../format';
+import {
+  formatDateTime,
+  formatVnd,
+  ledgerTypeLabel,
+  tierLabel,
+} from '../format';
 import { BackIcon, EditIcon, RefreshIcon } from './Icons';
 
 export function AccountantLedgerScreen({
@@ -214,7 +219,7 @@ export function AccountantLedgerScreen({
       </div>
 
       <form className="v2-card" onSubmit={(e) => void submitPayment(e)}>
-        <h3 className="v2-h3">Ghi thu tiền (idempotent)</h3>
+        <h3 className="v2-h3">Ghi thu tiền</h3>
         <label className="v2-field">
           Số tiền thu (VND)
           <input
@@ -266,7 +271,7 @@ export function AccountantLedgerScreen({
           (ledger?.entries ?? []).map((en) => (
             <div key={en.id} className="v2-row">
               <div>
-                <strong>{en.type}</strong>
+                <strong>{ledgerTypeLabel(en.type)}</strong>
                 <div className="v2-mut">
                   {formatDateTime(en.createdAt)} · {en.note ?? '—'}
                 </div>

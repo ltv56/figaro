@@ -56,6 +56,41 @@ export function tierLabel(tier: string | undefined): string {
   return tier;
 }
 
+const COUNT_STATUS: Record<string, string> = {
+  matched: 'Khớp',
+  pending: 'Chờ duyệt',
+  posted: 'Đã duyệt',
+  voided: 'Đã hủy',
+};
+
+const MOVEMENT_TYPE: Record<string, string> = {
+  opening: 'Tồn đầu kỳ',
+  receipt: 'Nhập kho',
+  ship: 'Xuất kho',
+  return: 'Hàng trả về',
+  adjust: 'Điều chỉnh',
+};
+
+const LEDGER_TYPE: Record<string, string> = {
+  opening: 'Dư đầu kỳ',
+  delivery: 'Giao hàng',
+  payment: 'Thu tiền',
+  return: 'Hàng trả về',
+  adjust: 'Điều chỉnh',
+};
+
+const ROLE: Record<string, string> = {
+  sales: 'Sale',
+  warehouse: 'Kho',
+  accountant: 'Kế toán',
+  admin: 'Admin',
+};
+
+export const countStatusLabel = (s: string) => COUNT_STATUS[s] ?? s;
+export const movementLabel = (t: string) => MOVEMENT_TYPE[t] ?? t;
+export const ledgerTypeLabel = (t: string) => LEDGER_TYPE[t] ?? t;
+export const roleLabel = (r: string) => ROLE[r] ?? r;
+
 export function customerInitials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return 'KH';
@@ -80,6 +115,12 @@ export function statusInfo(status: string): { label: string; dot: string } {
       return { label: 'Đã trả lại', dot: 'red' };
     case 'cancelled':
       return { label: 'Đã hủy', dot: 'red' };
+    case 'shipping':
+      return { label: 'Đang giao', dot: 'blue' };
+    case 'delivered':
+      return { label: 'Đã giao', dot: 'green' };
+    case 'returned':
+      return { label: 'Đã trả về', dot: 'red' };
     default:
       return { label: status, dot: 'blue' };
   }
