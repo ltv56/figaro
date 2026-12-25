@@ -80,6 +80,8 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | -------------- | ----------------------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------- |
 | `POST`         | `/auth/login`                             | Staff                    | Authenticate staff user (`sales`, `warehouse`, `accountant`, `admin`) with immediate revocation    |
 | `POST`         | `/webhooks/:tenantSlug/chat`              | Channel                  | Resolve tenant via narrow `SECURITY DEFINER` lookup, dedup message, enqueue debounce job           |
+| `GET`          | `/home/summary`                           | Staff                    | Role-scoped home page metrics (no money fields for warehouse)                                      |
+| `GET`          | `/conversations`                          | Sales, Admin             | Paginated conversation list with customer info and latest message                                  |
 | `POST` / `GET` | `/conversations/:id/messages`             | Customer, Sales          | Send/list messages and latest draft order                                                          |
 | `POST`         | `/conversations/:id/takeover` / `release` | Sales                    | Pause or resume bot for a conversation                                                             |
 | `POST`         | `/orders`                                 | Sales, Admin             | Create a manual order (`Idempotency-Key`, server-only tier pricing, enters `awaiting_review`)      |
@@ -88,7 +90,8 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | `PATCH`        | `/orders/:id/lines/:lineNo`               | Sales                    | Edit line (`If-Match`), recompute price, bump version (chat returns to `awaiting_customer`)        |
 | `POST`         | `/orders/:id/approve`                     | Sales, Admin             | Approve with `Idempotency-Key` + `If-Match`, check credit limit & reserve stock in one transaction |
 | `POST`         | `/orders/:id/ship` / `deliver` / `return` | Warehouse, Admin         | Warehouse fulfillment transitions (`Idempotency-Key` + `If-Match`, stock & ledger postings)        |
-| `GET`          | `/fulfillment/orders`                     | Warehouse, Admin         | Orders to ship (`?status=confirmed` or `shipping`), oldest change first, without money             |
+| `GET`          | `/fulfillment/orders`                     | Warehouse, Admin         | Fulfillment orders (`confirmed`, `shipping`, `delivered`, `returned`) without money fields         |
+| `GET`          | `/stock/movements`                        | Warehouse, Admin         | Paginated append-only stock movement history without money fields                                  |
 | `GET`          | `/products`                               | Sales, Warehouse, Admin  | Active products with units and stock; the warehouse gets no prices                                 |
 | `POST`         | `/orders/:id/reject` / `cancel`           | Sales / Customer         | Reject or cancel (releases reservations in sorted order; disallowed once `shipping`)               |
 | `POST`         | `/stock/receipts`                         | Warehouse, Admin         | Record idempotent stock receipts in `inventory` and append-only `stock_movements`                  |
@@ -99,7 +102,7 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | `GET` / `POST` | `/admin/users`                            | Admin                    | List and create staff accounts (first admin: `pnpm staff:create`)                                  |
 | `PATCH`        | `/admin/users/:id`                        | Admin                    | Lock, unlock or change role; one active admin always remains                                       |
 | `PUT`          | `/admin/customers/:id/credit-limit`       | Admin                    | Set or clear (`null`) a customer credit limit                                                      |
-| `GET`          | `/customers`                              | Accountant, Admin        | Page through customers with their credit limits                                                    |
+| `GET`          | `/customers`                              | Sales, Accountant, Admin | Page through customers with live `balanceVnd` and credit limits                                    |
 | `GET`          | `/customers/:id/ledger`                   | Accountant, Sales, Admin | View customer balance (`SUM(amount_vnd)`) and append-only ledger history                           |
 | `POST`         | `/customers/:id/payments`                 | Accountant, Admin        | Record idempotent customer payment in `customer_ledger` (`Idempotency-Key`)                        |
 | `GET`          | `/orders/:id/audit`                       | Sales                    | Append-only audit trail for an order                                                               |
