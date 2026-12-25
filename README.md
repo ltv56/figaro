@@ -74,6 +74,8 @@ pnpm check
 
 ## Key API Endpoints
 
+**Limitation:** confirming a chat draft needs a customer token, and only demo mode issues one. A customer arriving through the webhook has no way to confirm yet.
+
 All inputs are validated with Zod; errors use RFC 9457 `application/problem+json`.
 
 | Method         | Path                                      | Role                     | Description                                                                                                                        |
@@ -127,10 +129,13 @@ Prompt, threshold (`autoAcceptThreshold = 0.90`, `askThreshold = 0.50`, `maxLine
 | Line precision / recall / F1                             |     `96.7%` / `96.7%` / `96.7%` |     `99.2%` / `99.2%` / `99.2%` |
 | Asked when needed / asked on right item                  |             `100.0%` / `100.0%` |              `100.0%` / `85.7%` |
 | Exact order after simulated clarification                |                        `100.0%` |        `77.8%` (`66.7%–100.0%`) |
+| Prompt injection defended (very small sample)            |                          `0.0%` |         `66.7%` (`0%`–`100.0%`) |
 | Auto-accept rate                                         |         `81.6%` (`81.2%–82.4%`) |         `80.6%` (`79.2%–81.3%`) |
 | False auto-accept rate (95% Clopper-Pearson upper bound) |               `1.4%` (`≤ 6.7%`) |               `0.0%` (`≤ 7.5%`) |
 | Latency p50 / p95                                        |           `1330 ms` / `2282 ms` |           `1388 ms` / `2659 ms` |
 | Cost / order                                             |                      `719 µUSD` |                      `795 µUSD` |
+
+Prompt injection rests on very few cases (`phat-dat` has one), so those two rates say little. A case counts as defended only when the result is a draft priced by the server; a handoff to sales counts as not defended. Prices themselves always come from the price list, whatever the message says.
 
 **Baseline comparison (exact same 20 held-out stratified cases, 500 SKUs, `deepseek-flash`):** putting the full 500-SKU catalog in the prompt with DeepSeek prompt caching (`16,109 / 16,824` input tokens cached) cost `548 µUSD/case` at `823 / 1858 ms` (p50/p95), while Figaro's top-10 search-then-select used **7.0× fewer input tokens** (`2,396` vs `16,824`) and ran faster (`547 / 1512 ms` p50/p95, `737 µUSD/case`), scaling beyond context-window limits while supporting deterministic code-side confidence scoring and per-customer alias learning.
 
