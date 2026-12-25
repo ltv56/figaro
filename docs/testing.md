@@ -163,6 +163,19 @@ curl -s -H "$WH" "$API/products" | jq '.products[0]'
 
 # Error path: only confirmed and shipping can be listed (400)
 curl -s -H "$WH" "$API/fulfillment/orders?status=delivered" | jq -c .
+
+# Stock count flow (warehouse counts, admin approves; warehouse cannot call /stock/adjustments)
+COUNT_ID=$(curl -s -X POST "$API/stock/counts" -H "$WH" -H "$JSON" -H "Idempotency-Key: cnt-$RUN" \
+  -d "{\"productId\":\"$PRODUCT_ID\",\"countedQty\":10}" | jq -r .id)
+curl -s -H "$AUTH" "$API/stock/counts" | jq '{date, summary, pending: [.counts[] | select(.status=="pending") | {id, delta, question, movementsSinceCount}]}'
+
+# Void a wrong count (requires cause), or approve as a different admin (Idempotency-Key)
+curl -s -X POST "$API/stock/counts/$COUNT_ID/approve" -H "$AUTH" -H "$JSON" -H "Idempotency-Key: cnt-app-$RUN" \
+  -d '{"cause":"damaged bags"}' | jq -c .
+
+# Error path: warehouse calling /stock/adjustments directly returns 403
+curl -s -X POST "$API/stock/adjustments" -H "$WH" -H "$JSON" -H "Idempotency-Key: wh-adj-$RUN" \
+  -d "{\"productId\":\"$PRODUCT_ID\",\"qtyDelta\":-1,\"reason\":\"bypass\"}" | jq -c .
 ```
 
 ## 5. Running Evaluations

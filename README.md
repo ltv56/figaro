@@ -37,6 +37,7 @@ Every invariant is verified by automated tests against a real PostgreSQL 16 inst
 9. **Credit limit enforcement (`test/credit-ledger.test.ts`):** Order approval locks the customer row (`SELECT ... FOR UPDATE`) in strict lock order (`idempotency_keys` → `orders` → `customers` → `inventory`) and checks `current_debt + committed_undelivered + order_total <= credit_limit_vnd`. Verified with 10 concurrent approvals competing for credit room of 3 (exactly 3 succeed, 7 return 409) plus audited admin override requiring a mandatory reason.
 10. **At-most-once financial posting (`test/credit-ledger.test.ts`):** `customer_ledger` enforces `UNIQUE (tenant_id, idempotency_key)` for `delivery:<order_id>` debits and `payment:<key>` receipts. Verified with 20 parallel identical payment requests creating exactly 1 ledger row (different payload returns 422).
 11. **Derivable, append-only customer balance (`test/credit-ledger.test.ts`):** `figaro_app` has `SELECT, INSERT` only on `customer_ledger` (`UPDATE`/`DELETE` rejected with `42501`); customer balance is always `SUM(amount_vnd)`.
+12. **At-most-once stock count posting preserving post-count movements (`test/stock-counts.test.ts`):** Partial unique index enforces at most one `pending` count per `(tenant_id, product_id, warehouse_id)`; approval locks in `idempotency_keys` → `stock_counts` → `inventory` order, blocks self-approval, returns `409` with reserving orders if `on_hand + delta < reserved`, and adds `delta` rather than overwriting `on_hand`. Verified with 20 concurrent approvals posting once, count → ship → approve preserving the shipment, and concurrent approve vs void having one winner.
 
 ## Quickstart
 
@@ -90,7 +91,11 @@ All inputs are validated with Zod; errors use RFC 9457 `application/problem+json
 | `GET`          | `/fulfillment/orders`                     | Warehouse, Admin         | Orders to ship (`?status=confirmed` or `shipping`), oldest change first, without money             |
 | `GET`          | `/products`                               | Sales, Warehouse, Admin  | Active products with units and stock; the warehouse gets no prices                                 |
 | `POST`         | `/orders/:id/reject` / `cancel`           | Sales / Customer         | Reject or cancel (releases reservations in sorted order; disallowed once `shipping`)               |
-| `POST`         | `/stock/receipts` / `adjustments`         | Warehouse, Admin         | Record stock receipts or reasoned adjustments in `inventory` and append-only `stock_movements`     |
+| `POST`         | `/stock/receipts`                         | Warehouse, Admin         | Record idempotent stock receipts in `inventory` and append-only `stock_movements`                  |
+| `POST`         | `/stock/adjustments`                      | Admin                    | Record reasoned manual stock adjustments (restricted to admin so warehouse uses stock counts)      |
+| `POST` / `GET` | `/stock/counts`                           | Warehouse, Admin         | Submit physical count (server reads `on_hand`); view daily matched/discrepant/unchecked (VN time)  |
+| `POST`         | `/stock/counts/:id/void`                  | Warehouse, Admin         | Void a pending count with a mandatory cause (kept in history, allows recount)                      |
+| `POST`         | `/stock/counts/:id/approve`               | Admin                    | Approve a pending count (`Idempotency-Key`, different actor than counter; adds `delta` to stock)   |
 | `GET` / `POST` | `/admin/users`                            | Admin                    | List and create staff accounts (first admin: `pnpm staff:create`)                                  |
 | `PATCH`        | `/admin/users/:id`                        | Admin                    | Lock, unlock or change role; one active admin always remains                                       |
 | `PUT`          | `/admin/customers/:id/credit-limit`       | Admin                    | Set or clear (`null`) a customer credit limit                                                      |
