@@ -32,6 +32,7 @@ import {
   WarehouseFulfillmentScreen,
   WarehouseStockScreen,
 } from './components/WarehouseScreens';
+import { roleLabel } from './format';
 
 const SESSION_KEY = 'figaro.staff.session';
 
@@ -495,7 +496,7 @@ export function App() {
         </nav>
         <div className="top-right" style={{ marginLeft: 'auto' }}>
           <span className="v2-mut">
-            {session.user.email} ({session.user.role})
+            {session.user.email} ({roleLabel(session.user.role)})
           </span>
           {layoutToggle}
           <button

@@ -6,6 +6,7 @@ import {
   type StaffRole,
   type StaffUserView,
 } from '../api';
+import { roleLabel } from '../format';
 import { useArmedAction } from '../hooks/useArmedAction';
 import { LockIcon, RefreshIcon, UnlockIcon } from './Icons';
 
@@ -119,7 +120,7 @@ export function AdminStaffScreen({
         >
           {ALL_ROLES.map((r) => (
             <option key={r} value={r}>
-              {r}
+              {roleLabel(r)}
             </option>
           ))}
         </select>
@@ -195,7 +196,7 @@ export function AdminStaffScreen({
               >
                 {ALL_ROLES.map((r) => (
                   <option key={r} value={r}>
-                    {r}
+                    {roleLabel(r)}
                   </option>
                 ))}
               </select>
@@ -251,7 +252,7 @@ export function AdminStaffScreen({
                     >
                       {ALL_ROLES.map((r) => (
                         <option key={r} value={r}>
-                          {r}
+                          {roleLabel(r)}
                         </option>
                       ))}
                     </select>

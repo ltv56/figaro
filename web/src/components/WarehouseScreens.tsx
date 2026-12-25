@@ -10,7 +10,13 @@ import {
   type StockCountItem,
   type StockMovementView,
 } from '../api';
-import { formatDateTime, normalizeVi, shortOrderId } from '../format';
+import {
+  countStatusLabel,
+  formatDateTime,
+  movementLabel,
+  normalizeVi,
+  shortOrderId,
+} from '../format';
 import { useArmedAction } from '../hooks/useArmedAction';
 import { CheckIcon, CloseIcon, RefreshIcon } from './Icons';
 
@@ -551,7 +557,7 @@ export function WarehouseStockScreen({
                   <tr key={m.id}>
                     <td className="v2-mut">{formatDateTime(m.createdAt)}</td>
                     <td>{m.productName}</td>
-                    <td>{m.type}</td>
+                    <td>{movementLabel(m.type)}</td>
                     <td className="n">{m.qty > 0 ? `+${m.qty}` : m.qty}</td>
                     <td className="v2-mut">{m.reason ?? '—'}</td>
                   </tr>
@@ -891,7 +897,7 @@ export function StockCountsScreen({
                     <span
                       className={`v2-tag ${c.status === 'matched' || c.status === 'posted' ? 'ok' : c.status === 'pending' ? 'warn' : 'no'}`}
                     >
-                      {c.status}
+                      {countStatusLabel(c.status)}
                     </span>
                   </div>
                   <div className="v2-mut">
@@ -910,7 +916,7 @@ export function StockCountsScreen({
                       {c.movementsSinceCount
                         .map(
                           (m) =>
-                            `${m.type} (${m.qty > 0 ? `+${m.qty}` : m.qty})`,
+                            `${movementLabel(m.type)} (${m.qty > 0 ? `+${m.qty}` : m.qty})`,
                         )
                         .join(', ')}
                     </div>
@@ -1047,7 +1053,7 @@ export function StockCountsScreen({
                         <span
                           className={`v2-tag ${c.status === 'matched' || c.status === 'posted' ? 'ok' : c.status === 'pending' ? 'warn' : 'no'}`}
                         >
-                          {c.status}
+                          {countStatusLabel(c.status)}
                         </span>
                         {c.movementsSinceCount.length > 0 ? (
                           <div className="v2-mut" style={{ marginTop: 4 }}>
@@ -1055,7 +1061,7 @@ export function StockCountsScreen({
                             {c.movementsSinceCount
                               .map(
                                 (m) =>
-                                  `${m.type} (${m.qty > 0 ? `+${m.qty}` : m.qty})`,
+                                  `${movementLabel(m.type)} (${m.qty > 0 ? `+${m.qty}` : m.qty})`,
                               )
                               .join(', ')}
                           </div>
