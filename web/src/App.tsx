@@ -16,6 +16,10 @@ import {
   PhoneIcon,
 } from './components/Icons';
 import { RoleHome } from './components/RoleHome';
+import {
+  SalesCustomersScreen,
+  SalesOrdersScreen,
+} from './components/SalesScreens';
 
 const SESSION_KEY = 'figaro.staff.session';
 
@@ -251,18 +255,41 @@ export function App() {
   }
 
   const tabs = ROLE_TABS[session.user.role];
-  const content = (
-    <RoleHome
-      summary={summary}
-      loading={loadingSummary}
-      isMobile={isMobile}
-      onNavigate={setTab}
-      onRefresh={() => void fetchSummary()}
-      onOpenDemoChat={
-        summary?.demoMode ? () => setDemoChatOpen(true) : undefined
-      }
-    />
-  );
+  const renderContent = () => {
+    if (tab === 'orders') {
+      return (
+        <SalesOrdersScreen
+          token={session.token}
+          role={session.user.role}
+          isMobile={isMobile}
+          onNotify={notify}
+          onChanged={() => void fetchSummary()}
+        />
+      );
+    }
+    if (tab === 'customers') {
+      return (
+        <SalesCustomersScreen
+          token={session.token}
+          isMobile={isMobile}
+          onNotify={notify}
+        />
+      );
+    }
+    return (
+      <RoleHome
+        summary={summary}
+        loading={loadingSummary}
+        isMobile={isMobile}
+        onNavigate={setTab}
+        onRefresh={() => void fetchSummary()}
+        onOpenDemoChat={
+          summary?.demoMode ? () => setDemoChatOpen(true) : undefined
+        }
+      />
+    );
+  };
+  const content = renderContent();
 
   const layoutToggle = (
     <button
