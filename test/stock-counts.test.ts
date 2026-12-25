@@ -445,7 +445,7 @@ describe('Stock Counts (slice 3b) & Invariant 12', () => {
     expect(((await recount.json()) as CountResponse).status).toBe('matched');
   });
 
-  test('2. RBAC: sales forbidden, warehouse cannot approve, admin cannot self-approve', async () => {
+  test('2. RBAC: sales forbidden, warehouse cannot approve or directly adjust, admin cannot self-approve', async () => {
     const p = products[2]!;
 
     // Sales cannot access stock counts
@@ -453,6 +453,22 @@ describe('Stock Counts (slice 3b) & Invariant 12', () => {
       headers: { authorization: `Bearer ${salesToken}` },
     });
     expect(salesList.status).toBe(403);
+
+    // Warehouse cannot call POST /stock/adjustments anymore
+    const whAdjust = await fetch(`${baseUrl}/stock/adjustments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `wh-adj-${randomUUID()}`,
+      },
+      body: JSON.stringify({
+        productId: p.id,
+        qtyDelta: -1,
+        reason: 'try bypass',
+      }),
+    });
+    expect(whAdjust.status).toBe(403);
 
     // Admin1 records a discrepant count
     const cntRes = await fetch(`${baseUrl}/stock/counts`, {

@@ -1158,7 +1158,7 @@ export class FigaroController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() body: unknown,
   ) {
-    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    const claims = await this.authenticate(authHeader, ['admin']);
     if (!idempotencyKey || idempotencyKey.trim().length === 0) {
       throw new BadRequestException('Missing Idempotency-Key header');
     }
