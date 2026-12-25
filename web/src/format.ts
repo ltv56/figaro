@@ -88,13 +88,14 @@ export function unitPriceForTier(
   unit: CatalogUnitView,
   tier: string | undefined,
 ): number | null {
-  if (tier && unit.pricesByTier[tier] !== undefined) {
-    return unit.pricesByTier[tier]!;
+  const map = unit.pricesByTier ?? {};
+  if (tier && map[tier] !== undefined) {
+    return map[tier]!;
   }
-  if (unit.pricesByTier['standard'] !== undefined) {
-    return unit.pricesByTier['standard']!;
+  if (map['standard'] !== undefined) {
+    return map['standard']!;
   }
-  const first = Object.values(unit.pricesByTier)[0];
+  const first = Object.values(map)[0];
   return first ?? null;
 }
 
