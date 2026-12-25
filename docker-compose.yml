@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-figaro_owner_dev}
       POSTGRES_DB: ${POSTGRES_DB:-figaro}
     ports:
-      - '${POSTGRES_PORT:-5432}:5432'
+      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
     volumes:
       - figaro_pgdata:/var/lib/postgresql/data
     healthcheck:
