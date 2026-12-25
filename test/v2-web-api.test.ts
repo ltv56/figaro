@@ -274,4 +274,80 @@ describe('v2 Web API endpoints', () => {
       true,
     );
   });
+
+  test('3. GET /conversations and GET /home/summary serve role-scoped data without leaking money to warehouse', async () => {
+    // Conversations: sales & admin allowed, warehouse & accountant forbidden
+    for (const token of [warehouseToken, accountantToken]) {
+      const res = await fetch(`${baseUrl}/conversations`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(403);
+    }
+    const convRes = await fetch(`${baseUrl}/conversations`, {
+      headers: { authorization: `Bearer ${salesToken}` },
+    });
+    expect(convRes.status).toBe(200);
+    const convBody = (await convRes.json()) as {
+      conversations: Array<{ id: string; customerName: string }>;
+    };
+    expect(Array.isArray(convBody.conversations)).toBe(true);
+
+    // Home summary for each role
+    const salesHome = await fetch(`${baseUrl}/home/summary`, {
+      headers: { authorization: `Bearer ${salesToken}` },
+    });
+    expect(salesHome.status).toBe(200);
+    expect(await salesHome.json()).toMatchObject({
+      role: 'sales',
+      metrics: {
+        awaitingReviewOrders: expect.any(Number),
+        openConversations: expect.any(Number),
+        confirmedOrders: expect.any(Number),
+      },
+    });
+
+    const whHome = await fetch(`${baseUrl}/home/summary`, {
+      headers: { authorization: `Bearer ${warehouseToken}` },
+    });
+    expect(whHome.status).toBe(200);
+    const whText = await whHome.text();
+    expect(whText).not.toMatch(/price|total|vnd|credit|debt/i);
+    expect(JSON.parse(whText)).toMatchObject({
+      role: 'warehouse',
+      metrics: {
+        confirmedOrders: expect.any(Number),
+        shippingOrders: expect.any(Number),
+        pendingStockCounts: expect.any(Number),
+        uncheckedToday: expect.any(Number),
+      },
+    });
+
+    const accHome = await fetch(`${baseUrl}/home/summary`, {
+      headers: { authorization: `Bearer ${accountantToken}` },
+    });
+    expect(accHome.status).toBe(200);
+    expect(await accHome.json()).toMatchObject({
+      role: 'accountant',
+      metrics: {
+        totalDebtVnd: expect.any(Number),
+        customersWithDebt: expect.any(Number),
+        customersNearLimit: expect.any(Number),
+      },
+    });
+
+    const adminHome = await fetch(`${baseUrl}/home/summary`, {
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminHome.status).toBe(200);
+    expect(await adminHome.json()).toMatchObject({
+      role: 'admin',
+      metrics: {
+        awaitingReviewOrders: expect.any(Number),
+        pendingStockCounts: expect.any(Number),
+        activeStaff: expect.any(Number),
+        totalDebtVnd: expect.any(Number),
+        aiEnabled: expect.any(Boolean),
+      },
+    });
+  });
 });

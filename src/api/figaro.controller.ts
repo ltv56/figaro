@@ -62,6 +62,11 @@ import {
   salesRejectOrder,
 } from '../orders/sales-actions.js';
 import { listCustomers, setCreditLimit } from '../tenants/customers.js';
+import {
+  getRoleHomeSummary,
+  listConversations,
+  type StaffRole,
+} from '../tenants/home-summary.js';
 import { importCatalogCsv } from '../tenants/catalog-import.js';
 import {
   AuthError,
@@ -480,6 +485,36 @@ export class FigaroController {
       text: parsed.text,
       debounceSeconds: this.isDemoMode() ? parsed.debounceSeconds : undefined,
     });
+  }
+
+  @Get('home/summary')
+  async homeSummary(@Headers('authorization') authHeader: string | undefined) {
+    const claims = await this.authenticate(authHeader, [
+      'sales',
+      'warehouse',
+      'accountant',
+      'admin',
+    ]);
+    return getRoleHomeSummary(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      role: claims.role as StaffRole,
+      demoMode: this.isDemoMode(),
+    });
+  }
+
+  @Get('conversations')
+  async conversations(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
+    const page = PageSchema.parse(query);
+    return {
+      conversations: await listConversations(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        ...page,
+      }),
+    };
   }
 
   @Post('conversations/:id/messages')
