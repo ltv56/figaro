@@ -9,7 +9,7 @@ import {
   type StockCountItem,
   type StockMovementView,
 } from '../api';
-import { formatDateTime, shortOrderId } from '../format';
+import { formatDateTime, normalizeVi, shortOrderId } from '../format';
 import { useArmedAction } from '../hooks/useArmedAction';
 import { CheckIcon, CloseIcon, RefreshIcon } from './Icons';
 
@@ -322,6 +322,7 @@ export function WarehouseStockScreen({
 }) {
   const [products, setProducts] = useState<CatalogProductView[]>([]);
   const [movements, setMovements] = useState<StockMovementView[]>([]);
+  const [stockQuery, setStockQuery] = useState('');
   const [productId, setProductId] = useState('');
   const [qty, setQty] = useState('10');
   const [reason, setReason] = useState('');
@@ -423,17 +424,38 @@ export function WarehouseStockScreen({
     </form>
   );
 
+  const qNorm = normalizeVi(stockQuery.trim());
+  const filteredProducts = qNorm
+    ? products.filter(
+        (p) =>
+          normalizeVi(p.name).includes(qNorm) ||
+          normalizeVi(p.sku).includes(qNorm),
+      )
+    : products;
+  const visibleProducts = filteredProducts.slice(0, 100);
+
   if (isMobile) {
     return (
       <div className="v2-mobile-stack">
         {receiptForm}
-        <h3 className="v2-h3">Tồn kho hiện tại</h3>
-        {products.slice(0, 30).map((p) => {
+        <h3 className="v2-h3">Tồn kho ({filteredProducts.length})</h3>
+        <input
+          className="v2-input"
+          placeholder="Tìm theo tên hoặc SKU…"
+          value={stockQuery}
+          onChange={(e) => setStockQuery(e.target.value)}
+        />
+        {visibleProducts.map((p) => {
           const st = p.stock?.[0];
           const onHand = st?.onHand ?? 0;
           const reserved = st?.reserved ?? 0;
           return (
-            <div key={p.id} className="v2-card">
+            <button
+              key={p.id}
+              type="button"
+              className={`v2-card v2-click ${productId === p.id ? 'sel' : ''}`}
+              onClick={() => setProductId(p.id)}
+            >
               <div className="v2-row">
                 <strong>{p.name}</strong>
                 <span className="v2-tag">Còn bán {onHand - reserved}</span>
@@ -441,9 +463,15 @@ export function WarehouseStockScreen({
               <div className="v2-mut">
                 {p.sku} · Tồn: {onHand} · Đang giữ: {reserved}
               </div>
-            </div>
+            </button>
           );
         })}
+        {filteredProducts.length > 100 ? (
+          <div className="v2-mut">
+            Đang hiện 100 / {filteredProducts.length} mã — gõ thêm từ khóa để
+            lọc.
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -452,7 +480,18 @@ export function WarehouseStockScreen({
     <div className="v2-pad">
       <div className="v2-split">
         <div className="v2-mobile-stack">
-          <h2 className="v2-h2">Tồn kho sản phẩm</h2>
+          <div className="v2-row">
+            <h2 className="v2-h2">
+              Tồn kho sản phẩm ({filteredProducts.length})
+            </h2>
+            <input
+              className="v2-input"
+              style={{ width: 240 }}
+              placeholder="Tìm theo tên hoặc SKU…"
+              value={stockQuery}
+              onChange={(e) => setStockQuery(e.target.value)}
+            />
+          </div>
           <div className="v2-table-wrap">
             <table className="v2-table">
               <thead>
@@ -465,12 +504,22 @@ export function WarehouseStockScreen({
                 </tr>
               </thead>
               <tbody>
-                {products.slice(0, 50).map((p) => {
+                {visibleProducts.map((p) => {
                   const st = p.stock?.[0];
                   const onHand = st?.onHand ?? 0;
                   const reserved = st?.reserved ?? 0;
                   return (
-                    <tr key={p.id}>
+                    <tr
+                      key={p.id}
+                      style={{
+                        cursor: 'pointer',
+                        background:
+                          productId === p.id
+                            ? 'var(--primary-tint)'
+                            : undefined,
+                      }}
+                      onClick={() => setProductId(p.id)}
+                    >
                       <td className="mono">{p.sku}</td>
                       <td>
                         <strong>{p.name}</strong>
@@ -484,6 +533,12 @@ export function WarehouseStockScreen({
               </tbody>
             </table>
           </div>
+          {filteredProducts.length > 100 ? (
+            <div className="v2-mut">
+              Đang hiện 100 / {filteredProducts.length} mã — nhập từ khóa để thu
+              hẹp.
+            </div>
+          ) : null}
           <h3 className="v2-h3">Lịch sử nhập xuất gần đây</h3>
           <div className="v2-table-wrap">
             <table className="v2-table">
@@ -532,9 +587,11 @@ export function StockCountsScreen({
   onChanged: () => void;
 }) {
   const [data, setData] = useState<DailyStockCountsResponse | null>(null);
+  const [countTab, setCountTab] = useState<'counts' | 'unchecked'>('counts');
+  const [uncheckedQuery, setUncheckedQuery] = useState('');
   const [date, setDate] = useState('');
   const [productId, setProductId] = useState('');
-  const [countedQty, setCountedQty] = useState('0');
+  const [countedQty, setCountedQty] = useState('');
   const [voidTarget, setVoidTarget] = useState<StockCountItem | null>(null);
   const [voidCause, setVoidCause] = useState('');
   const [errorBox, setErrorBox] = useState<string | null>(null);
@@ -568,7 +625,14 @@ export function StockCountsScreen({
     e.preventDefault();
     setErrorBox(null);
     const qty = Number(countedQty);
-    if (!productId || !Number.isInteger(qty) || qty < 0) return;
+    if (
+      !productId ||
+      countedQty.trim() === '' ||
+      !Number.isInteger(qty) ||
+      qty < 0
+    ) {
+      return;
+    }
     try {
       const res = await apiRequest<{ status: string; delta: number }>(
         '/stock/counts',
@@ -584,6 +648,7 @@ export function StockCountsScreen({
           ? 'Đã ghi nhận: Khớp sổ kho'
           : `Đã ghi nhận lệch (${res.delta > 0 ? `+${res.delta}` : res.delta}) — chờ admin duyệt`,
       );
+      setCountedQty('');
       await load();
       onChanged();
     } catch (err) {
@@ -646,6 +711,43 @@ export function StockCountsScreen({
   }
 
   const currentActor = `user:${currentUserId}`;
+  const unchNorm = normalizeVi(uncheckedQuery.trim());
+  const filteredUnchecked = (data?.unchecked ?? []).filter(
+    (u) =>
+      !unchNorm ||
+      normalizeVi(u.name).includes(unchNorm) ||
+      normalizeVi(u.sku).includes(unchNorm),
+  );
+
+  const subTabs = (
+    <div className="v2-row">
+      <div className="v2-seg">
+        <button
+          type="button"
+          className={countTab === 'counts' ? 'on' : ''}
+          onClick={() => setCountTab('counts')}
+        >
+          Phiếu đã đếm ({data?.counts.length ?? 0})
+        </button>
+        <button
+          type="button"
+          className={countTab === 'unchecked' ? 'on' : ''}
+          onClick={() => setCountTab('unchecked')}
+        >
+          Chưa kiểm ({data?.summary.unchecked ?? 0})
+        </button>
+      </div>
+      {countTab === 'unchecked' ? (
+        <input
+          className="v2-input"
+          style={{ width: isMobile ? '100%' : 240 }}
+          placeholder="Tìm mã chưa kiểm…"
+          value={uncheckedQuery}
+          onChange={(e) => setUncheckedQuery(e.target.value)}
+        />
+      ) : null}
+    </div>
+  );
 
   const headerBar = (
     <div className="v2-row">
@@ -750,54 +852,82 @@ export function StockCountsScreen({
         {errorBox ? <div className="v2-err">{errorBox}</div> : null}
         {voidModal}
         {countForm}
-        {(data?.counts ?? []).map((c) => {
-          const canApprove =
-            role === 'admin' &&
-            c.status === 'pending' &&
-            c.countedBy !== currentActor;
-          return (
-            <div key={c.id} className="v2-card">
-              <div className="v2-row">
-                <strong>{c.productName}</strong>
-                <span
-                  className={`v2-tag ${c.status === 'matched' || c.status === 'posted' ? 'ok' : c.status === 'pending' ? 'warn' : 'no'}`}
-                >
-                  {c.status}
-                </span>
-              </div>
-              <div className="v2-mut">
-                Sổ: {c.bookQty} · Đếm: {c.countedQty} · Lệch:{' '}
-                <strong>{c.delta > 0 ? `+${c.delta}` : c.delta}</strong>
-              </div>
-              {c.question ? <div className="v2-warn">{c.question}</div> : null}
-              {c.movementsSinceCount.length > 0 ? (
-                <div className="v2-mut">
-                  Phát sinh sau lúc đếm: {c.movementsSinceCount.length} phiếu
-                </div>
-              ) : null}
-              {c.status === 'pending' ? (
+        {subTabs}
+        {countTab === 'unchecked'
+          ? filteredUnchecked.slice(0, 60).map((u) => (
+              <button
+                key={u.productId}
+                type="button"
+                className={`v2-card v2-click ${productId === u.productId ? 'sel' : ''}`}
+                onClick={() => {
+                  setProductId(u.productId);
+                  setCountedQty('');
+                }}
+              >
                 <div className="v2-row">
-                  <button
-                    type="button"
-                    className="v2-btn d"
-                    onClick={() => setVoidTarget(c)}
-                  >
-                    Hủy để đếm lại
-                  </button>
-                  {canApprove ? (
-                    <button
-                      type="button"
-                      className="v2-btn"
-                      onClick={() => void approveCount(c)}
+                  <strong>{u.name}</strong>
+                  <span className="v2-tag">Chưa kiểm</span>
+                </div>
+                <div className="v2-mut">
+                  {u.sku} · Sổ: {u.onHand} · Đang giữ: {u.reserved}
+                </div>
+              </button>
+            ))
+          : (data?.counts ?? []).map((c) => {
+              const isSelfCount = c.countedBy === currentActor;
+              const canApprove =
+                role === 'admin' && c.status === 'pending' && !isSelfCount;
+              return (
+                <div key={c.id} className="v2-card">
+                  <div className="v2-row">
+                    <strong>{c.productName}</strong>
+                    <span
+                      className={`v2-tag ${c.status === 'matched' || c.status === 'posted' ? 'ok' : c.status === 'pending' ? 'warn' : 'no'}`}
                     >
-                      Duyệt ({c.delta > 0 ? `+${c.delta}` : c.delta})
-                    </button>
+                      {c.status}
+                    </span>
+                  </div>
+                  <div className="v2-mut">
+                    Sổ: {c.bookQty} · Đếm: {c.countedQty} · Lệch:{' '}
+                    <strong>{c.delta > 0 ? `+${c.delta}` : c.delta}</strong>
+                  </div>
+                  {c.question ? (
+                    <div className="v2-warn">{c.question}</div>
+                  ) : null}
+                  {c.movementsSinceCount.length > 0 ? (
+                    <div className="v2-mut">
+                      Phát sinh sau lúc đếm: {c.movementsSinceCount.length}{' '}
+                      phiếu
+                    </div>
+                  ) : null}
+                  {role === 'admin' && c.status === 'pending' && isSelfCount ? (
+                    <div className="v2-mut">
+                      Bạn là người đếm phiếu này — cần admin khác duyệt.
+                    </div>
+                  ) : null}
+                  {c.status === 'pending' ? (
+                    <div className="v2-row">
+                      <button
+                        type="button"
+                        className="v2-btn d"
+                        onClick={() => setVoidTarget(c)}
+                      >
+                        Hủy để đếm lại
+                      </button>
+                      {canApprove ? (
+                        <button
+                          type="button"
+                          className="v2-btn"
+                          onClick={() => void approveCount(c)}
+                        >
+                          Duyệt ({c.delta > 0 ? `+${c.delta}` : c.delta})
+                        </button>
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
-              ) : null}
-            </div>
-          );
-        })}
+              );
+            })}
       </div>
     );
   }
@@ -807,103 +937,158 @@ export function StockCountsScreen({
       {headerBar}
       {errorBox ? <div className="v2-err">{errorBox}</div> : null}
       {voidModal}
+      {subTabs}
       <div className="v2-split">
-        <div className="v2-table-wrap">
-          <table className="v2-table">
-            <thead>
-              <tr>
-                <th>Sản phẩm</th>
-                <th className="n">Sổ</th>
-                <th className="n">Đếm</th>
-                <th className="n">Lệch</th>
-                <th>Trạng thái & phát sinh</th>
-                <th>Thao tác</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data?.counts ?? []).map((c) => {
-                const canApprove =
-                  role === 'admin' &&
-                  c.status === 'pending' &&
-                  c.countedBy !== currentActor;
-                return (
-                  <tr key={c.id}>
+        {countTab === 'unchecked' ? (
+          <div className="v2-table-wrap">
+            <table className="v2-table">
+              <thead>
+                <tr>
+                  <th>SKU</th>
+                  <th>Sản phẩm chưa kiểm</th>
+                  <th className="n">Sổ kho</th>
+                  <th className="n">Đang giữ</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredUnchecked.slice(0, 100).map((u) => (
+                  <tr
+                    key={u.productId}
+                    style={{
+                      background:
+                        productId === u.productId
+                          ? 'var(--primary-tint)'
+                          : undefined,
+                    }}
+                  >
+                    <td className="mono">{u.sku}</td>
                     <td>
-                      <strong>{c.productName}</strong>
-                      <div className="v2-mut">{c.sku}</div>
-                      {c.question ? (
-                        <div className="v2-warn" style={{ marginTop: 6 }}>
-                          {c.question}
-                        </div>
-                      ) : null}
+                      <strong>{u.name}</strong>
                     </td>
-                    <td className="n">{c.bookQty}</td>
-                    <td className="n">{c.countedQty}</td>
-                    <td className="n">
-                      <strong>{c.delta > 0 ? `+${c.delta}` : c.delta}</strong>
-                    </td>
+                    <td className="n">{u.onHand}</td>
+                    <td className="n">{u.reserved}</td>
                     <td>
-                      <span
-                        className={`v2-tag ${c.status === 'matched' || c.status === 'posted' ? 'ok' : c.status === 'pending' ? 'warn' : 'no'}`}
+                      <button
+                        type="button"
+                        className="v2-btn q"
+                        onClick={() => {
+                          setProductId(u.productId);
+                          setCountedQty('');
+                        }}
                       >
-                        {c.status}
-                      </span>
-                      {c.movementsSinceCount.length > 0 ? (
-                        <div className="v2-mut" style={{ marginTop: 4 }}>
-                          Phát sinh sau đếm:{' '}
-                          {c.movementsSinceCount
-                            .map(
-                              (m) =>
-                                `${m.type} (${m.qty > 0 ? `+${m.qty}` : m.qty})`,
-                            )
-                            .join(', ')}
-                        </div>
-                      ) : null}
-                      {c.cause ? (
-                        <div className="v2-mut">Lý do: {c.cause}</div>
-                      ) : null}
-                    </td>
-                    <td>
-                      {c.status === 'pending' ? (
-                        <div className="btn-group">
-                          {canApprove ? (
-                            <button
-                              type="button"
-                              className="v2-ibtn ok"
-                              aria-label="Duyệt lệch kiểm kê"
-                              title="Duyệt lệch kiểm kê"
-                              onClick={() => void approveCount(c)}
-                            >
-                              <CheckIcon />
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className="v2-ibtn d"
-                            aria-label="Hủy phiếu kiểm kê"
-                            title="Hủy phiếu để đếm lại"
-                            onClick={() => setVoidTarget(c)}
-                          >
-                            <CloseIcon />
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="v2-mut">—</span>
-                      )}
+                        Chọn đếm
+                      </button>
                     </td>
                   </tr>
-                );
-              })}
-              {!loading && (data?.counts.length ?? 0) === 0 ? (
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="v2-table-wrap">
+            <table className="v2-table">
+              <thead>
                 <tr>
-                  <td colSpan={6} className="v2-mut">
-                    Chưa có phiếu kiểm kê nào trong ngày này.
-                  </td>
+                  <th>Sản phẩm</th>
+                  <th className="n">Sổ</th>
+                  <th className="n">Đếm</th>
+                  <th className="n">Lệch</th>
+                  <th>Trạng thái & phát sinh</th>
+                  <th>Thao tác</th>
                 </tr>
-              ) : null}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {(data?.counts ?? []).map((c) => {
+                  const isSelfCount = c.countedBy === currentActor;
+                  const canApprove =
+                    role === 'admin' && c.status === 'pending' && !isSelfCount;
+                  return (
+                    <tr key={c.id}>
+                      <td>
+                        <strong>{c.productName}</strong>
+                        <div className="v2-mut">{c.sku}</div>
+                        {c.question ? (
+                          <div className="v2-warn" style={{ marginTop: 6 }}>
+                            {c.question}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="n">{c.bookQty}</td>
+                      <td className="n">{c.countedQty}</td>
+                      <td className="n">
+                        <strong>{c.delta > 0 ? `+${c.delta}` : c.delta}</strong>
+                      </td>
+                      <td>
+                        <span
+                          className={`v2-tag ${c.status === 'matched' || c.status === 'posted' ? 'ok' : c.status === 'pending' ? 'warn' : 'no'}`}
+                        >
+                          {c.status}
+                        </span>
+                        {c.movementsSinceCount.length > 0 ? (
+                          <div className="v2-mut" style={{ marginTop: 4 }}>
+                            Phát sinh sau đếm:{' '}
+                            {c.movementsSinceCount
+                              .map(
+                                (m) =>
+                                  `${m.type} (${m.qty > 0 ? `+${m.qty}` : m.qty})`,
+                              )
+                              .join(', ')}
+                          </div>
+                        ) : null}
+                        {c.cause ? (
+                          <div className="v2-mut">Lý do: {c.cause}</div>
+                        ) : null}
+                        {role === 'admin' &&
+                        c.status === 'pending' &&
+                        isSelfCount ? (
+                          <div className="v2-mut">
+                            Bạn là người đếm — cần admin khác duyệt.
+                          </div>
+                        ) : null}
+                      </td>
+                      <td>
+                        {c.status === 'pending' ? (
+                          <div className="btn-group">
+                            {canApprove ? (
+                              <button
+                                type="button"
+                                className="v2-ibtn ok"
+                                aria-label="Duyệt lệch kiểm kê"
+                                title="Duyệt lệch kiểm kê"
+                                onClick={() => void approveCount(c)}
+                              >
+                                <CheckIcon />
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="v2-ibtn d"
+                              aria-label="Hủy phiếu kiểm kê"
+                              title="Hủy phiếu để đếm lại"
+                              onClick={() => setVoidTarget(c)}
+                            >
+                              <CloseIcon />
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="v2-mut">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {!loading && (data?.counts.length ?? 0) === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="v2-mut">
+                      Chưa có phiếu kiểm kê nào trong ngày này.
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        )}
         {countForm}
       </div>
     </div>
