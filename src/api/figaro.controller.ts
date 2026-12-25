@@ -32,6 +32,7 @@ import {
   processConversationTurn,
   setConversationBotPaused,
   skipMessagesFromAiOffPeriod,
+  ConversationNotFoundError,
 } from '../conversation/worker.js';
 import {
   approveStockCount,
@@ -225,6 +226,11 @@ const CustomerPaymentSchema = z.object({
 const CreditLimitSchema = z.object({
   creditLimitVnd: z.number().int().min(0).max(MAX_PAYMENT_VND).nullable(),
 });
+
+// Route ids go straight into uuid columns
+const UuidParam = {
+  transform: (value: unknown) => z.guid().parse(value),
+};
 
 const CsvImportSchema = z.object({
   csvText: z.string().min(1),
@@ -586,19 +592,25 @@ export class FigaroController {
       return ing;
     }
 
+    const id = UuidParam.transform(conversationId);
+
     // Sales / Admin reply automatically pauses bot for this conversation (spec fixed rule)
     return rt.tenantDb.withTenant(claims.tenantId, async (trx) => {
-      await trx
+      const conversation = await trx
         .updateTable('conversations')
         .set({ bot_paused: true, updated_at: new Date() })
-        .where('id', '=', conversationId)
-        .execute();
+        .where('id', '=', id)
+        .returning(['id'])
+        .executeTakeFirst();
+      if (!conversation) {
+        throw new ConversationNotFoundError(`Conversation ${id} not found`);
+      }
 
       const msg = await trx
         .insertInto('messages')
         .values({
           tenant_id: claims.tenantId,
-          conversation_id: conversationId,
+          conversation_id: id,
           channel: 'sales',
           channel_message_id:
             parsed.channelMessageId ?? `sales-${randomUUID()}`,
@@ -615,7 +627,7 @@ export class FigaroController {
           order_id: null,
           actor: claims.sub,
           type: 'conversation.sales_replied',
-          payload: { conversationId, messageId: msg.id },
+          payload: { conversationId: id, messageId: msg.id },
         })
         .execute();
 
@@ -625,7 +637,7 @@ export class FigaroController {
 
   @Get('conversations/:id/messages')
   async getConversationMessages(
-    @Param('id') conversationId: string,
+    @Param('id', UuidParam) conversationId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
     const claims = await this.authenticate(authHeader, [
@@ -711,7 +723,7 @@ export class FigaroController {
   @Post('conversations/:id/takeover')
   @HttpCode(200)
   async takeover(
-    @Param('id') conversationId: string,
+    @Param('id', UuidParam) conversationId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
     const claims = await this.authenticate(authHeader, ['sales', 'admin']);
@@ -727,7 +739,7 @@ export class FigaroController {
   @Post('conversations/:id/release')
   @HttpCode(200)
   async release(
-    @Param('id') conversationId: string,
+    @Param('id', UuidParam) conversationId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
     const claims = await this.authenticate(authHeader, ['sales', 'admin']);
@@ -743,7 +755,7 @@ export class FigaroController {
   @Post('orders/:id/customer-confirm')
   @HttpCode(200)
   async confirmByCustomer(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() body: unknown,
@@ -894,7 +906,7 @@ export class FigaroController {
 
   @Patch('orders/:id/lines/:lineNo')
   async editLine(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Param('lineNo') lineNoRaw: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
@@ -923,7 +935,7 @@ export class FigaroController {
   @Post('orders/:id/approve')
   @HttpCode(200)
   async approve(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
@@ -973,7 +985,7 @@ export class FigaroController {
   @Post('orders/:id/ship')
   @HttpCode(200)
   async ship(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
@@ -995,7 +1007,7 @@ export class FigaroController {
   @Post('orders/:id/deliver')
   @HttpCode(200)
   async deliver(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
@@ -1017,7 +1029,7 @@ export class FigaroController {
   @Post('orders/:id/return')
   @HttpCode(200)
   async returnShippedOrder(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
@@ -1042,7 +1054,7 @@ export class FigaroController {
   @Post('orders/:id/reject')
   @HttpCode(200)
   async reject(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('if-match') ifMatch: string | undefined,
     @Body() body: unknown,
@@ -1064,7 +1076,7 @@ export class FigaroController {
   @Post('orders/:id/cancel')
   @HttpCode(200)
   async cancel(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {
@@ -1100,7 +1112,7 @@ export class FigaroController {
 
   @Get('orders/:id/audit')
   async orderAudit(
-    @Param('id') orderId: string,
+    @Param('id', UuidParam) orderId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
     const claims = await this.authenticate(authHeader, ['sales', 'admin']);
@@ -1160,7 +1172,7 @@ export class FigaroController {
 
   @Get('customers/:id/ledger')
   async customerLedger(
-    @Param('id') customerId: string,
+    @Param('id', UuidParam) customerId: string,
     @Headers('authorization') authHeader: string | undefined,
   ) {
     const claims = await this.authenticate(authHeader, [
@@ -1177,7 +1189,7 @@ export class FigaroController {
   @Post('customers/:id/payments')
   @HttpCode(201)
   async customerPayment(
-    @Param('id') customerId: string,
+    @Param('id', UuidParam) customerId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() body: unknown,
@@ -1297,7 +1309,7 @@ export class FigaroController {
   @Post('stock/counts/:id/void')
   @HttpCode(200)
   async voidCount(
-    @Param('id') countId: string,
+    @Param('id', UuidParam) countId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {
@@ -1314,7 +1326,7 @@ export class FigaroController {
   @Post('stock/counts/:id/approve')
   @HttpCode(200)
   async approveCount(
-    @Param('id') countId: string,
+    @Param('id', UuidParam) countId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() body?: unknown,
@@ -1406,7 +1418,7 @@ export class FigaroController {
 
   @Patch('admin/users/:id')
   async adminUpdateUser(
-    @Param('id') userId: string,
+    @Param('id', UuidParam) userId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {
@@ -1423,7 +1435,7 @@ export class FigaroController {
 
   @Put('admin/customers/:id/credit-limit')
   async adminSetCreditLimit(
-    @Param('id') customerId: string,
+    @Param('id', UuidParam) customerId: string,
     @Headers('authorization') authHeader: string | undefined,
     @Body() body: unknown,
   ) {

@@ -4,6 +4,7 @@ import {
   type ExceptionFilter,
   HttpException,
   HttpStatus,
+  Logger,
 } from '@nestjs/common';
 import { ZodError } from 'zod';
 import {
@@ -53,6 +54,8 @@ function isNumericOutOfRange(exception: unknown): boolean {
 
 @Catch()
 export class ProblemDetailsFilter implements ExceptionFilter {
+  private readonly logger = new Logger(ProblemDetailsFilter.name);
+
   catch(exception: unknown, host: ArgumentsHost): void {
     const ctx = host.switchToHttp();
     const res = ctx.getResponse<HttpResponseLike>();
@@ -151,8 +154,14 @@ export class ProblemDetailsFilter implements ExceptionFilter {
           : typeof body === 'object' && body !== null && 'message' in body
             ? String((body as { message: unknown }).message)
             : exception.message;
-    } else if (exception instanceof Error) {
-      detail = exception.message;
+      if (typeof body === 'object' && body !== null && 'errors' in body) {
+        extra['errors'] = (body as { errors: unknown }).errors;
+      }
+    } else {
+      // The message may name tables or constraints, so it stays in the log
+      this.logger.error(
+        exception instanceof Error ? exception.stack : String(exception),
+      );
     }
 
     res
