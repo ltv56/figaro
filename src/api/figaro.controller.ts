@@ -5,6 +5,7 @@ import {
   Controller,
   Get,
   Headers,
+  Ip,
   HttpCode,
   Inject,
   NotFoundException,
@@ -293,12 +294,20 @@ export class FigaroController {
 
   @Post('auth/login')
   @HttpCode(200)
-  async login(@Body() body: unknown) {
+  async login(@Body() body: unknown, @Ip() ip: string) {
     const parsed = LoginSchema.parse(body);
+    // Keyed by address too, so bad guesses elsewhere cannot lock a user out
     this.rateLimit(
       'LOGIN_RATE_LIMIT_PER_MIN',
-      `login:${parsed.tenantSlug}:${parsed.email.toLowerCase()}`,
+      `login:${ip}:${parsed.tenantSlug}:${parsed.email.toLowerCase()}`,
       30,
+    );
+    // A higher cap per account, so changing address does not give unlimited guesses
+    this.rateLimit(
+      'LOGIN_RATE_LIMIT_PER_MIN',
+      `login-account:${parsed.tenantSlug}:${parsed.email.toLowerCase()}`,
+      30,
+      5,
     );
     return authenticateUser(this.rt().tenantDb, {
       tenantSlug: parsed.tenantSlug,
@@ -308,9 +317,14 @@ export class FigaroController {
     });
   }
 
-  private rateLimit(envVar: string, key: string, defaultLimit: number): void {
+  private rateLimit(
+    envVar: string,
+    key: string,
+    defaultLimit: number,
+    factor = 1,
+  ): void {
     const raw = process.env[envVar];
-    const limit = raw ? Number(raw) : defaultLimit;
+    const limit = (raw ? Number(raw) : defaultLimit) * factor;
     if (Number.isFinite(limit) && limit > 0) {
       this.rateLimiter.check(key, limit);
     }
@@ -430,9 +444,15 @@ export class FigaroController {
     @Headers('x-figaro-signature') signatureHeader: string | undefined,
     @Req() req: { rawBody?: Buffer },
     @Body() body: unknown,
+    @Ip() ip: string,
   ) {
     const rt = this.rt();
-    this.rateLimit('WEBHOOK_RATE_LIMIT_PER_MIN', `webhook:${tenantSlug}`, 120);
+    // Guards the lookup and the signature check themselves
+    this.rateLimit(
+      'WEBHOOK_RATE_LIMIT_PER_MIN',
+      `webhook-ip:${ip}:${tenantSlug}`,
+      120,
+    );
     const tenantId = await rt.tenantDb.lookupTenantIdBySlug(tenantSlug);
     if (!tenantId) {
       throw new NotFoundException(`Tenant ${tenantSlug} not found`);
@@ -456,6 +476,8 @@ export class FigaroController {
       signatureHeader,
       rawBody,
     });
+    // Counted after the signature, so strangers cannot use up the quota
+    this.rateLimit('WEBHOOK_RATE_LIMIT_PER_MIN', `webhook:${tenantSlug}`, 120);
 
     const parsed = WebhookChatSchema.parse(body);
 
