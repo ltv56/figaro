@@ -13,6 +13,11 @@ import {
 } from '../auth/users.js';
 import { ConversationNotFoundError } from '../conversation/worker.js';
 import {
+  StockCountBelowReservedError,
+  StockCountConflictError,
+  StockCountNotFoundError,
+} from '../inventory/stock-counts.js';
+import {
   CreditLimitExceededError,
   IdempotencyKeyMismatchError,
   InsufficientStockError,
@@ -103,6 +108,19 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       status = HttpStatus.NOT_FOUND;
       title = 'Conversation Not Found';
       detail = exception.message;
+    } else if (exception instanceof StockCountNotFoundError) {
+      status = HttpStatus.NOT_FOUND;
+      title = 'Stock Count Not Found';
+      detail = exception.message;
+    } else if (exception instanceof StockCountConflictError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Stock Count Conflict';
+      detail = exception.message;
+    } else if (exception instanceof StockCountBelowReservedError) {
+      status = HttpStatus.CONFLICT;
+      title = 'Stock Count Below Reserved';
+      detail = exception.message;
+      Object.assign(extra, exception.details);
     } else if (exception instanceof OrderConflictError) {
       status = HttpStatus.CONFLICT;
       title = 'Order Conflict';

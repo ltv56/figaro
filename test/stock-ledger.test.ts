@@ -45,6 +45,7 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
   let warehouseId: string;
   let productId: string;
   let warehouseToken: string;
+  let adminToken: string;
   let salesToken: string;
   const jwtSecret = 'test-secret-stock-ledger-32-chars-min!!';
 
@@ -114,6 +115,12 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
     });
     await createUser(tenantDb, {
       tenantId,
+      email: 'admin@minhan.local',
+      password: 'AdminPassword#1',
+      role: 'admin',
+    });
+    await createUser(tenantDb, {
+      tenantId,
       email: 'sales@minhan.local',
       password: 'SalesPassword#1',
       role: 'sales',
@@ -128,6 +135,20 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
             tenantSlug: 'minh-an',
             email: 'wh@minhan.local',
             password: 'WarehousePassword#1',
+          }),
+        })
+      ).json()) as { token: string }
+    ).token;
+
+    adminToken = (
+      (await (
+        await fetch(`${baseUrl}/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            tenantSlug: 'minh-an',
+            email: 'admin@minhan.local',
+            password: 'AdminPassword#1',
           }),
         })
       ).json()) as { token: string }
@@ -202,11 +223,23 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
     expect(b2.onHand).toBe(b1.onHand);
     expect(b2.replayed).toBe(true);
 
+    // Warehouse cannot directly adjust stock anymore (admin only, 403)
+    const whAdjForbid = await fetch(`${baseUrl}/stock/adjustments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${warehouseToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': `adj-wh-${randomUUID()}`,
+      },
+      body: JSON.stringify({ productId, qtyDelta: -5, reason: 'try adjust' }),
+    });
+    expect(whAdjForbid.status).toBe(403);
+
     // Adjustment without reason is rejected (400)
     const badAdj = await fetch(`${baseUrl}/stock/adjustments`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${warehouseToken}`,
+        authorization: `Bearer ${adminToken}`,
         'content-type': 'application/json',
         'idempotency-key': `adj-${randomUUID()}`,
       },
@@ -214,11 +247,11 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
     });
     expect(badAdj.status).toBe(400);
 
-    // Valid negative adjustment
+    // Valid negative adjustment (admin)
     const okAdj = await fetch(`${baseUrl}/stock/adjustments`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${warehouseToken}`,
+        authorization: `Bearer ${adminToken}`,
         'content-type': 'application/json',
         'idempotency-key': `adj-${randomUUID()}`,
       },
@@ -257,7 +290,7 @@ describe('Stock Ledger: stock_movements, receipts, and adjustments', () => {
     const hugeNeg = await fetch(`${baseUrl}/stock/adjustments`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${warehouseToken}`,
+        authorization: `Bearer ${adminToken}`,
         'content-type': 'application/json',
         'idempotency-key': `adj-neg-${randomUUID()}`,
       },
