@@ -1,3 +1,4 @@
+import { sql } from 'kysely';
 import type { TenantDb } from '../db/tenant-db.js';
 import { OrderNotFoundError } from '../orders/state-machine.js';
 
@@ -5,19 +6,37 @@ export async function listCustomers(
   tenantDb: TenantDb,
   input: { tenantId: string; limit: number; offset: number },
 ) {
-  const rows = await tenantDb.withTenant(input.tenantId, (trx) =>
-    trx
-      .selectFrom('customers')
-      .select(['id', 'name', 'phone', 'tier', 'credit_limit_vnd'])
-      .orderBy('name')
-      .orderBy('id')
-      .limit(input.limit)
-      .offset(input.offset)
-      .execute(),
-  );
-  return rows.map(({ credit_limit_vnd, ...row }) => ({
+  const rows = await tenantDb.withTenant(input.tenantId, async (trx) => {
+    const res = await sql<{
+      id: string;
+      name: string;
+      phone: string;
+      tier: string;
+      credit_limit_vnd: number | null;
+      balance_vnd: number;
+    }>`
+      SELECT
+        c.id,
+        c.name,
+        c.phone,
+        c.tier,
+        c.credit_limit_vnd,
+        COALESCE(SUM(l.amount_vnd), 0)::bigint AS balance_vnd
+      FROM customers c
+      LEFT JOIN customer_ledger l
+        ON l.tenant_id = c.tenant_id
+       AND l.customer_id = c.id
+      GROUP BY c.id, c.name, c.phone, c.tier, c.credit_limit_vnd
+      ORDER BY c.name, c.id
+      LIMIT ${input.limit}
+      OFFSET ${input.offset}
+    `.execute(trx);
+    return res.rows;
+  });
+  return rows.map(({ credit_limit_vnd, balance_vnd, ...row }) => ({
     ...row,
     creditLimitVnd: credit_limit_vnd,
+    balanceVnd: balance_vnd,
   }));
 }
 

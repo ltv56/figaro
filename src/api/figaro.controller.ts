@@ -39,6 +39,7 @@ import {
   voidStockCount,
 } from '../inventory/stock-counts.js';
 import {
+  listStockMovements,
   recordStockAdjustment,
   recordStockReceipt,
 } from '../inventory/stock-ledger.js';
@@ -61,6 +62,11 @@ import {
   salesRejectOrder,
 } from '../orders/sales-actions.js';
 import { listCustomers, setCreditLimit } from '../tenants/customers.js';
+import {
+  getRoleHomeSummary,
+  listConversations,
+  type StaffRole,
+} from '../tenants/home-summary.js';
 import { importCatalogCsv } from '../tenants/catalog-import.js';
 import {
   AuthError,
@@ -108,7 +114,14 @@ const PageSchema = z.object({
 });
 
 const FulfillmentQuerySchema = PageSchema.extend({
-  status: z.enum(['confirmed', 'shipping']).default('confirmed'),
+  status: z
+    .enum(['confirmed', 'shipping', 'delivered', 'returned'])
+    .default('confirmed'),
+});
+
+const StockMovementsQuerySchema = PageSchema.extend({
+  productId: z.string().uuid().optional(),
+  warehouseId: z.string().uuid().optional(),
 });
 
 const WebhookChatSchema = z.object({
@@ -472,6 +485,36 @@ export class FigaroController {
       text: parsed.text,
       debounceSeconds: this.isDemoMode() ? parsed.debounceSeconds : undefined,
     });
+  }
+
+  @Get('home/summary')
+  async homeSummary(@Headers('authorization') authHeader: string | undefined) {
+    const claims = await this.authenticate(authHeader, [
+      'sales',
+      'warehouse',
+      'accountant',
+      'admin',
+    ]);
+    return getRoleHomeSummary(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      role: claims.role as StaffRole,
+      demoMode: this.isDemoMode(),
+    });
+  }
+
+  @Get('conversations')
+  async conversations(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['sales', 'admin']);
+    const page = PageSchema.parse(query);
+    return {
+      conversations: await listConversations(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        ...page,
+      }),
+    };
   }
 
   @Post('conversations/:id/messages')
@@ -1079,7 +1122,11 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Query() query: unknown,
   ) {
-    const claims = await this.authenticate(authHeader, ['accountant', 'admin']);
+    const claims = await this.authenticate(authHeader, [
+      'sales',
+      'accountant',
+      'admin',
+    ]);
     const page = PageSchema.parse(query);
     return {
       customers: await listCustomers(this.rt().tenantDb, {
@@ -1126,6 +1173,21 @@ export class FigaroController {
       note: parsed.note,
       actor: claims.sub,
     });
+  }
+
+  @Get('stock/movements')
+  async getStockMovements(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    const parsed = StockMovementsQuerySchema.parse(query);
+    return {
+      movements: await listStockMovements(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        ...parsed,
+      }),
+    };
   }
 
   @Post('stock/receipts')
