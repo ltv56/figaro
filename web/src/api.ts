@@ -182,6 +182,23 @@ export interface ReservingOrderView {
   reservedQty: number;
 }
 
+export interface StaffConversationItem {
+  id: string;
+  customerId: string;
+  customerName: string;
+  customerTier: string;
+  state: string;
+  botPaused: boolean;
+  lastProcessedSeq: number;
+  updatedAt: string;
+  lastMessage: {
+    text: string;
+    direction: string;
+    channel: string;
+    createdAt: string;
+  } | null;
+}
+
 export interface DemoConversationSummary {
   id: string;
   customer_id: string;

@@ -231,6 +231,19 @@ export function AccountantLedgerScreen({
             required
           />
         </label>
+        {(() => {
+          const parsedAmt = Number(amountVnd);
+          const curBal = ledger?.balanceVnd ?? selected.balanceVnd;
+          if (!Number.isInteger(parsedAmt) || parsedAmt <= 0) return null;
+          const afterBal = curBal - parsedAmt;
+          return (
+            <div className={afterBal < 0 ? 'v2-warn' : 'v2-mut'}>
+              Nợ sau khi ghi:{' '}
+              <strong className="num">{formatVnd(afterBal)}</strong>
+              {afterBal < 0 ? ' (thu nhiều hơn số nợ hiện tại)' : ''}
+            </div>
+          );
+        })()}
         <label className="v2-field">
           Ghi chú
           <input
@@ -241,7 +254,11 @@ export function AccountantLedgerScreen({
           />
         </label>
         <button type="submit" className="v2-btn" disabled={savingPay}>
-          {savingPay ? 'Đang ghi…' : 'Ghi thu tiền'}
+          {savingPay
+            ? 'Đang ghi…'
+            : Number(amountVnd) > 0
+              ? `Ghi thu ${formatVnd(Number(amountVnd))}`
+              : 'Ghi thu tiền'}
         </button>
       </form>
 

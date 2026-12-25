@@ -70,15 +70,24 @@ export function RoleHome({
           <div className="v2-card v2-kpi">
             <span className="v2-mut">Hội thoại đang mở</span>
             <span className="v2-big num">{m.openConversations}</span>
-            {summary.demoMode && onOpenDemoChat ? (
+            <div className="v2-row">
               <button
                 type="button"
                 className="v2-btn q"
-                onClick={onOpenDemoChat}
+                onClick={() => onNavigate('inbox')}
               >
-                Mở chat demo
+                Mở hộp thư
               </button>
-            ) : null}
+              {summary.demoMode && onOpenDemoChat ? (
+                <button
+                  type="button"
+                  className="v2-btn q"
+                  onClick={onOpenDemoChat}
+                >
+                  Chat demo
+                </button>
+              ) : null}
+            </div>
           </div>
           <div className="v2-card v2-kpi">
             <span className="v2-mut">Đơn đã duyệt (chờ kho)</span>
@@ -111,17 +120,11 @@ export function RoleHome({
           <button
             type="button"
             className="v2-card v2-kpi v2-click"
-            onClick={() =>
-              summary.demoMode && onOpenDemoChat
-                ? onOpenDemoChat()
-                : onNavigate('orders')
-            }
+            onClick={() => onNavigate('inbox')}
           >
             <span className="v2-mut">Hội thoại đang mở</span>
             <span className="v2-big num">{m.openConversations}</span>
-            <span className="v2-tag warn">
-              {summary.demoMode ? 'Mở chat demo' : 'Đang theo dõi'}
-            </span>
+            <span className="v2-tag warn">Mở hộp thư</span>
           </button>
           <button
             type="button"
@@ -321,13 +324,29 @@ export function RoleHome({
             {m.aiEnabled ? 'Đang bật' : 'Đã tắt'}
           </span>
           <span className="v2-big num">{formatVnd(m.totalDebtVnd)}</span>
-          <button
-            type="button"
-            className="v2-btn q"
-            onClick={() => onNavigate('staff')}
-          >
-            Quản lý tài khoản
-          </button>
+          <div className="v2-row">
+            <button
+              type="button"
+              className="v2-btn q"
+              onClick={() => onNavigate('ledger')}
+            >
+              Công nợ
+            </button>
+            <button
+              type="button"
+              className="v2-btn q"
+              onClick={() => onNavigate('staff')}
+            >
+              Tài khoản
+            </button>
+            <button
+              type="button"
+              className="v2-btn q"
+              onClick={() => onNavigate('settings')}
+            >
+              Cài đặt
+            </button>
+          </div>
         </div>
       </div>
     );

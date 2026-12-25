@@ -5,6 +5,7 @@ import {
   type StaffRole,
   type StaffUserView,
 } from '../api';
+import { useArmedAction } from '../hooks/useArmedAction';
 import { LockIcon, RefreshIcon, UnlockIcon } from './Icons';
 
 const ALL_ROLES: StaffRole[] = ['sales', 'warehouse', 'accountant', 'admin'];
@@ -27,6 +28,7 @@ export function AdminStaffScreen({
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<StaffRole>('sales');
   const [saving, setSaving] = useState(false);
+  const { armedKey, armOrRun } = useArmedAction();
 
   const load = useCallback(async () => {
     try {
@@ -136,15 +138,43 @@ export function AdminStaffScreen({
             <div className="v2-row">
               <strong>{u.email}</strong>
               {u.id !== currentUserId ? (
-                <button
-                  type="button"
-                  className={`v2-ibtn ${u.active ? 'd' : 'ok'}`}
-                  aria-label={u.active ? 'Khóa tài khoản' : 'Mở khóa tài khoản'}
-                  title={u.active ? 'Khóa tài khoản' : 'Mở khóa tài khoản'}
-                  onClick={() => void updateUser(u, { active: !u.active })}
-                >
-                  {u.active ? <LockIcon /> : <UnlockIcon />}
-                </button>
+                u.active ? (
+                  <button
+                    type="button"
+                    className={
+                      armedKey === `lock:${u.id}` ? 'v2-btn d' : 'v2-ibtn d'
+                    }
+                    aria-label={
+                      armedKey === `lock:${u.id}`
+                        ? 'Bấm lần nữa để xác nhận khóa tài khoản'
+                        : 'Khóa tài khoản'
+                    }
+                    title={
+                      armedKey === `lock:${u.id}`
+                        ? 'Bấm lần nữa để khóa'
+                        : 'Khóa tài khoản'
+                    }
+                    onClick={() =>
+                      armOrRun(
+                        `lock:${u.id}`,
+                        () => void updateUser(u, { active: false }),
+                      )
+                    }
+                  >
+                    <LockIcon />
+                    {armedKey === `lock:${u.id}` ? 'Xác nhận khóa?' : null}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="v2-ibtn ok"
+                    aria-label="Mở khóa tài khoản"
+                    title="Mở khóa tài khoản"
+                    onClick={() => void updateUser(u, { active: true })}
+                  >
+                    <UnlockIcon />
+                  </button>
+                )
               ) : (
                 <span className="v2-tag">Bạn</span>
               )}
@@ -232,21 +262,47 @@ export function AdminStaffScreen({
                   </td>
                   <td>
                     {u.id !== currentUserId ? (
-                      <button
-                        type="button"
-                        className={`v2-ibtn ${u.active ? 'd' : 'ok'}`}
-                        aria-label={
-                          u.active ? 'Khóa tài khoản' : 'Mở khóa tài khoản'
-                        }
-                        title={
-                          u.active ? 'Khóa tài khoản' : 'Mở khóa tài khoản'
-                        }
-                        onClick={() =>
-                          void updateUser(u, { active: !u.active })
-                        }
-                      >
-                        {u.active ? <LockIcon /> : <UnlockIcon />}
-                      </button>
+                      u.active ? (
+                        <button
+                          type="button"
+                          className={
+                            armedKey === `lock:${u.id}`
+                              ? 'v2-btn d'
+                              : 'v2-ibtn d'
+                          }
+                          aria-label={
+                            armedKey === `lock:${u.id}`
+                              ? 'Bấm lần nữa để xác nhận khóa tài khoản'
+                              : 'Khóa tài khoản'
+                          }
+                          title={
+                            armedKey === `lock:${u.id}`
+                              ? 'Bấm lần nữa để khóa'
+                              : 'Khóa tài khoản'
+                          }
+                          onClick={() =>
+                            armOrRun(
+                              `lock:${u.id}`,
+                              () => void updateUser(u, { active: false }),
+                            )
+                          }
+                        >
+                          <LockIcon />
+                          {armedKey === `lock:${u.id}`
+                            ? 'Xác nhận khóa?'
+                            : null}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="v2-ibtn ok"
+                          aria-label="Mở khóa tài khoản"
+                          title="Mở khóa tài khoản"
+                          onClick={() => void updateUser(u, { active: true })}
+                        >
+                          <UnlockIcon />
+                        </button>
+                      )
                     ) : (
                       <span className="v2-mut">Tài khoản hiện tại</span>
                     )}

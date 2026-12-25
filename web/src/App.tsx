@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
   apiRequest,
@@ -14,6 +14,7 @@ import {
 } from './components/AdminScreens';
 import { DemoConsole } from './components/DemoConsole';
 import {
+  BackIcon,
   BrandLogo,
   DesktopIcon,
   HomeIcon,
@@ -21,6 +22,7 @@ import {
   PhoneIcon,
 } from './components/Icons';
 import { RoleHome } from './components/RoleHome';
+import { SalesInboxScreen } from './components/SalesInboxScreen';
 import {
   SalesCustomersScreen,
   SalesOrdersScreen,
@@ -41,6 +43,7 @@ interface NavItem {
 const ROLE_TABS: Record<StaffRole, NavItem[]> = {
   sales: [
     { id: 'home', label: 'Trang chủ' },
+    { id: 'inbox', label: 'Hộp thư' },
     { id: 'orders', label: 'Đơn hàng' },
     { id: 'customers', label: 'Khách hàng' },
   ],
@@ -109,6 +112,7 @@ export function App() {
     text: string;
     isError?: boolean;
   } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const autoMobile = useAutoMobile();
   const [layoutOverride, setLayoutOverride] = useState<
@@ -119,7 +123,13 @@ export function App() {
 
   const notify = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
-    window.setTimeout(() => setToast(null), 3500);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3500);
   }, []);
 
   const logout = useCallback(() => {
@@ -266,6 +276,16 @@ export function App() {
 
   const tabs = ROLE_TABS[session.user.role];
   const renderContent = () => {
+    if (tab === 'inbox') {
+      return (
+        <SalesInboxScreen
+          token={session.token}
+          isMobile={isMobile}
+          onNotify={notify}
+          onOpenOrderTab={() => setTab('orders')}
+        />
+      );
+    }
     if (tab === 'orders') {
       return (
         <SalesOrdersScreen
@@ -389,7 +409,19 @@ export function App() {
       <div className="v2-mobile-shell">
         <header className="v2-mobile-top">
           <div className="brand">
-            <BrandLogo />
+            {tab !== 'home' ? (
+              <button
+                type="button"
+                className="v2-ibtn"
+                aria-label="Quay về trang chủ"
+                title="Quay về trang chủ"
+                onClick={() => setTab('home')}
+              >
+                <BackIcon />
+              </button>
+            ) : (
+              <BrandLogo />
+            )}
             <span>Figaro</span>
           </div>
           <div className="btn-group">
@@ -407,7 +439,7 @@ export function App() {
         </header>
         <main className="v2-mobile-main">{content}</main>
         <nav className="v2-mobile-nav" aria-label="Điều hướng điện thoại">
-          {tabs.slice(0, 5).map((item) => (
+          {tabs.slice(0, 4).map((item) => (
             <button
               key={item.id}
               type="button"
@@ -420,7 +452,9 @@ export function App() {
           ))}
         </nav>
         {toast ? (
-          <div className={`toast ${toast.isError ? 'err' : ''}`}>
+          <div
+            className={`toast show v2-mobile-toast ${toast.isError ? 'error' : ''}`}
+          >
             {toast.text}
           </div>
         ) : null}
@@ -476,7 +510,7 @@ export function App() {
       </header>
       <main className="v2-shell-main">{content}</main>
       {toast ? (
-        <div className={`toast ${toast.isError ? 'err' : ''}`}>
+        <div className={`toast show ${toast.isError ? 'error' : ''}`}>
           {toast.text}
         </div>
       ) : null}
