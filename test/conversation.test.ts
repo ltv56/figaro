@@ -1191,7 +1191,7 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     expect(afterRemove.ord.total_vnd).toBe(2 * 90_000);
 
     // Case 2: clarification turn where AI omits already-resolved line 1 and only resolves asking line 2
-    const custClarify = await createCustomer('0015');
+    const custClarify = await createCustomer('0915');
     const cIng1 = await ingestInboundMessage(tenantDb, appBoss, {
       tenantId,
       customerId: custClarify,
@@ -1304,5 +1304,80 @@ describe('Conversation, pg-boss stately debounce, and draft locking', () => {
     expect(clarified.lines[0]?.sku).toBe('TC-DEN-1KG');
     expect(clarified.lines[0]?.qty).toBe(5);
     expect(clarified.lines[1]?.qty).toBe(3);
+  });
+
+  test('14. "add N more" sums with the open line, whether the AI returns the delta or the total', async () => {
+    const cust = await createCustomer('7315');
+    let conversationId = '';
+    async function turn(text: string, line: Record<string, unknown>) {
+      const ing = await ingestInboundMessage(tenantDb, appBoss, {
+        tenantId,
+        customerId: cust,
+        channel: 'web',
+        channelMessageId: `more-${randomUUID()}`,
+        text,
+        debounceSeconds: 60,
+      });
+      conversationId = ing.conversationId;
+      const res = await processConversationTurn(
+        tenantDb,
+        makeControlledProvider(() => ({
+          intent: 'order',
+          lines: [
+            {
+              product_query: 'tc den',
+              unit: 'bịch',
+              same_as_last_order: false,
+              ...line,
+            },
+          ],
+        })),
+        { tenantId, conversationId },
+      );
+      const lines = await tenantDb.withTenant(tenantId, (trx) =>
+        trx
+          .selectFrom('order_lines')
+          .select(['qty'])
+          .where('order_id', '=', res.orderId!)
+          .orderBy('line_no', 'asc')
+          .execute(),
+      );
+      return lines.map((l) => l.qty);
+    }
+
+    await turn('5 bich tc den', { raw_text: '5 bich tc den', qty: 5 });
+    expect(
+      await turn('them 2 bich tc den nua', {
+        raw_text: 'them 2 bich tc den nua',
+        qty: 2,
+        operation: 'add',
+      }),
+    ).toEqual([7]);
+    // The AI already added it up itself
+    expect(
+      await turn('thêm 2 bịch nữa', {
+        raw_text: 'thêm 2 bịch nữa',
+        qty: 9,
+        operation: 'update',
+        target_line_no: 1,
+      }),
+    ).toEqual([9]);
+    // The number may be written as a word
+    expect(
+      await turn('cho thêm hai bịch', {
+        raw_text: 'thêm hai bịch',
+        qty: 2,
+        operation: 'add',
+      }),
+    ).toEqual([11]);
+    // An old line echoed by the AI is not added a second time
+    expect(
+      await turn('giao buoi sang nhe', {
+        raw_text: 'them 2 bich tc den nua',
+        qty: 2,
+        operation: 'update',
+        target_line_no: 1,
+      }),
+    ).toEqual([2]);
   });
 });
