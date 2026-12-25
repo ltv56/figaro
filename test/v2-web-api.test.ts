@@ -26,7 +26,11 @@ import { seedTenantA } from '../src/db/seed.js';
 import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
 import { recordCustomerPayment } from '../src/ledger/customer-ledger.js';
 import { approveOrder } from '../src/orders/approve.js';
-import { deliverOrder, shipOrder } from '../src/orders/fulfillment.js';
+import {
+  deliverOrder,
+  returnOrder,
+  shipOrder,
+} from '../src/orders/fulfillment.js';
 import { createManualOrder } from '../src/orders/manual-order.js';
 
 describe('v2 Web API endpoints', () => {
@@ -191,5 +195,83 @@ describe('v2 Web API endpoints', () => {
       headers: { authorization: `Bearer ${warehouseToken}` },
     });
     expect(whRes.status).toBe(403);
+  });
+
+  test('2. Warehouse can list delivered/returned orders and stock movements without money fields', async () => {
+    // Delivered order was already created in test 1; create a returned order too
+    const manual = await createManualOrder(tenantDb, {
+      tenantId,
+      customerId,
+      lines: [{ ...item, qty: 1 }],
+      idempotencyKey: `ord-ret-${randomUUID()}`,
+      actor: 'sales:test',
+    });
+    const appRes = await approveOrder(tenantDb, {
+      tenantId,
+      orderId: manual.orderId,
+      expectedVersion: manual.version,
+      idempotencyKey: `app-ret-${randomUUID()}`,
+      actor: 'sales:test',
+      actorRole: 'sales',
+    });
+    const shipRes = await shipOrder(tenantDb, {
+      tenantId,
+      orderId: manual.orderId,
+      expectedVersion: appRes.version,
+      idempotencyKey: `ship-ret-${randomUUID()}`,
+      actor: 'wh:test',
+    });
+    await returnOrder(tenantDb, {
+      tenantId,
+      orderId: manual.orderId,
+      expectedVersion: shipRes.version,
+      idempotencyKey: `ret-${randomUUID()}`,
+      actor: 'wh:test',
+      reason: 'closed shop',
+    });
+
+    const delRes = await fetch(
+      `${baseUrl}/fulfillment/orders?status=delivered`,
+      { headers: { authorization: `Bearer ${warehouseToken}` } },
+    );
+    expect(delRes.status).toBe(200);
+    const delText = await delRes.text();
+    expect(delText).not.toMatch(/price|total|vnd|credit/i);
+    const delOrders = (
+      JSON.parse(delText) as { orders: Array<{ status: string }> }
+    ).orders;
+    expect(delOrders.length).toBeGreaterThanOrEqual(1);
+    expect(delOrders[0]!.status).toBe('delivered');
+
+    const retRes = await fetch(
+      `${baseUrl}/fulfillment/orders?status=returned`,
+      { headers: { authorization: `Bearer ${warehouseToken}` } },
+    );
+    expect(retRes.status).toBe(200);
+    const retBody = (await retRes.json()) as {
+      orders: Array<{ id: string; status: string }>;
+    };
+    expect(retBody.orders.some((o) => o.id === manual.orderId)).toBe(true);
+
+    // Stock movements endpoint for warehouse & admin (sales forbidden)
+    const movForbid = await fetch(`${baseUrl}/stock/movements`, {
+      headers: { authorization: `Bearer ${salesToken}` },
+    });
+    expect(movForbid.status).toBe(403);
+
+    const movRes = await fetch(
+      `${baseUrl}/stock/movements?productId=${item.productId}&limit=10`,
+      { headers: { authorization: `Bearer ${warehouseToken}` } },
+    );
+    expect(movRes.status).toBe(200);
+    const movText = await movRes.text();
+    expect(movText).not.toMatch(/price|total|vnd|credit/i);
+    const movBody = JSON.parse(movText) as {
+      movements: Array<{ productId: string; type: string; qty: number }>;
+    };
+    expect(movBody.movements.some((m) => m.type === 'return')).toBe(true);
+    expect(movBody.movements.every((m) => m.productId === item.productId)).toBe(
+      true,
+    );
   });
 });

@@ -396,11 +396,15 @@ export async function listFulfillmentOrders(
   tenantDb: TenantDb,
   input: {
     tenantId: string;
-    status: 'confirmed' | 'shipping';
+    status: 'confirmed' | 'shipping' | 'delivered' | 'returned';
     limit: number;
     offset: number;
   },
 ) {
+  const dir =
+    input.status === 'delivered' || input.status === 'returned'
+      ? 'desc'
+      : 'asc';
   return tenantDb.withTenant(input.tenantId, async (trx) => {
     const orders = await trx
       .selectFrom('orders')
@@ -415,8 +419,8 @@ export async function listFulfillmentOrders(
         'customers.phone as customerPhone',
       ])
       .where('orders.status', '=', input.status)
-      .orderBy('orders.updated_at')
-      .orderBy('orders.id')
+      .orderBy('orders.updated_at', dir)
+      .orderBy('orders.id', dir)
       .limit(input.limit)
       .offset(input.offset)
       .execute();

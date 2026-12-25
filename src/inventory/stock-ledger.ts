@@ -330,3 +330,56 @@ export async function recordStockAdjustment(
     return { ...responsePayload, replayed: false };
   });
 }
+
+export async function listStockMovements(
+  tenantDb: TenantDb,
+  input: {
+    tenantId: string;
+    productId?: string;
+    warehouseId?: string;
+    limit: number;
+    offset: number;
+  },
+) {
+  return tenantDb.withTenant(input.tenantId, async (trx) => {
+    let query = trx
+      .selectFrom('stock_movements')
+      .innerJoin('products', 'products.id', 'stock_movements.product_id')
+      .innerJoin('warehouses', 'warehouses.id', 'stock_movements.warehouse_id')
+      .select([
+        'stock_movements.id',
+        'stock_movements.product_id as productId',
+        'products.sku',
+        'products.name as productName',
+        'stock_movements.warehouse_id as warehouseId',
+        'warehouses.name as warehouseName',
+        'stock_movements.qty',
+        'stock_movements.type',
+        'stock_movements.order_id as orderId',
+        'stock_movements.reason',
+        'stock_movements.actor',
+        'stock_movements.created_at as createdAt',
+      ])
+      .orderBy('stock_movements.created_at', 'desc')
+      .orderBy('stock_movements.id', 'desc')
+      .limit(input.limit)
+      .offset(input.offset);
+
+    if (input.productId) {
+      query = query.where('stock_movements.product_id', '=', input.productId);
+    }
+    if (input.warehouseId) {
+      query = query.where(
+        'stock_movements.warehouse_id',
+        '=',
+        input.warehouseId,
+      );
+    }
+
+    const rows = await query.execute();
+    return rows.map((r) => ({
+      ...r,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  });
+}

@@ -39,6 +39,7 @@ import {
   voidStockCount,
 } from '../inventory/stock-counts.js';
 import {
+  listStockMovements,
   recordStockAdjustment,
   recordStockReceipt,
 } from '../inventory/stock-ledger.js';
@@ -108,7 +109,14 @@ const PageSchema = z.object({
 });
 
 const FulfillmentQuerySchema = PageSchema.extend({
-  status: z.enum(['confirmed', 'shipping']).default('confirmed'),
+  status: z
+    .enum(['confirmed', 'shipping', 'delivered', 'returned'])
+    .default('confirmed'),
+});
+
+const StockMovementsQuerySchema = PageSchema.extend({
+  productId: z.string().uuid().optional(),
+  warehouseId: z.string().uuid().optional(),
 });
 
 const WebhookChatSchema = z.object({
@@ -1130,6 +1138,21 @@ export class FigaroController {
       note: parsed.note,
       actor: claims.sub,
     });
+  }
+
+  @Get('stock/movements')
+  async getStockMovements(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    const parsed = StockMovementsQuerySchema.parse(query);
+    return {
+      movements: await listStockMovements(this.rt().tenantDb, {
+        tenantId: claims.tenantId,
+        ...parsed,
+      }),
+    };
   }
 
   @Post('stock/receipts')
