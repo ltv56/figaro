@@ -379,6 +379,29 @@ export class ApiError extends Error {
 
 const API_BASE = '/api';
 
+const openKeys = new Map<string, string>();
+
+// A retry of the same action reuses its key, so it cannot be applied twice
+export async function idempotentRequest<T>(
+  path: string,
+  options: {
+    token: string;
+    body: unknown;
+    headers?: Record<string, string>;
+  },
+): Promise<T> {
+  const signature = JSON.stringify([path, options.body, options.headers]);
+  const key = openKeys.get(signature) ?? `web-${crypto.randomUUID()}`;
+  openKeys.set(signature, key);
+  const result = await apiRequest<T>(path, {
+    ...options,
+    method: 'POST',
+    headers: { ...options.headers, 'idempotency-key': key },
+  });
+  openKeys.delete(signature);
+  return result;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {

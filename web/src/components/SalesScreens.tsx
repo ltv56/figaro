@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ApiError,
   apiRequest,
+  idempotentRequest,
   type CatalogProductView,
   type CustomerListItem,
   type OrderView,
@@ -108,10 +109,8 @@ export function SalesOrdersScreen({
     setSubmitting(true);
     setActionErr(null);
     try {
-      await apiRequest('/orders', {
-        method: 'POST',
+      await idempotentRequest('/orders', {
         token,
-        headers: { 'idempotency-key': `web-ord-${crypto.randomUUID()}` },
         body: { customerId, lines: draftLines },
       });
       onNotify('Đã tạo đơn hàng mới (chờ duyệt)');
@@ -129,13 +128,9 @@ export function SalesOrdersScreen({
   async function handleApprove(order: OrderView, withOverride = false) {
     setActionErr(null);
     try {
-      await apiRequest(`/orders/${order.id}/approve`, {
-        method: 'POST',
+      await idempotentRequest(`/orders/${order.id}/approve`, {
         token,
-        headers: {
-          'idempotency-key': `web-app-${order.id}-${crypto.randomUUID()}`,
-          'if-match': String(order.version),
-        },
+        headers: { 'if-match': String(order.version) },
         body: withOverride
           ? { overrideCreditLimit: true, overrideReason: overrideReason.trim() }
           : {},

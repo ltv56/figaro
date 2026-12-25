@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   apiRequest,
+  idempotentRequest,
   type CatalogProductView,
   type StaffRole,
   type StaffUserView,
@@ -373,10 +374,8 @@ export function AdminSettingsScreen({
       return;
     setSavingAdj(true);
     try {
-      await apiRequest('/stock/adjustments', {
-        method: 'POST',
+      await idempotentRequest('/stock/adjustments', {
         token,
-        headers: { 'idempotency-key': `web-adj-${crypto.randomUUID()}` },
         body: { productId, qtyDelta: delta, reason: reason.trim() },
       });
       onNotify('Đã ghi điều chỉnh tồn kho');

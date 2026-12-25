@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   apiRequest,
+  idempotentRequest,
   type CustomerLedgerResponse,
   type CustomerListItem,
   type StaffRole,
@@ -83,12 +84,8 @@ export function AccountantLedgerScreen({
     if (!Number.isInteger(amt) || amt <= 0) return;
     setSavingPay(true);
     try {
-      await apiRequest(`/customers/${selected.id}/payments`, {
-        method: 'POST',
+      await idempotentRequest(`/customers/${selected.id}/payments`, {
         token,
-        headers: {
-          'idempotency-key': `web-pay-${selected.id}-${crypto.randomUUID()}`,
-        },
         body: { amountVnd: amt, note: note.trim() || undefined },
       });
       onNotify(`Đã ghi thu ${formatVnd(amt)} cho ${selected.name}`);

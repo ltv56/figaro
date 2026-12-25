@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ApiError,
   apiRequest,
+  idempotentRequest,
   type CatalogProductView,
   type DailyStockCountsResponse,
   type FulfillmentOrderView,
@@ -60,13 +61,9 @@ export function WarehouseFulfillmentScreen({
     reason?: string,
   ) {
     try {
-      await apiRequest(`/orders/${order.id}/${action}`, {
-        method: 'POST',
+      await idempotentRequest(`/orders/${order.id}/${action}`, {
         token,
-        headers: {
-          'idempotency-key': `web-${action}-${order.id}-${crypto.randomUUID()}`,
-          'if-match': String(order.version),
-        },
+        headers: { 'if-match': String(order.version) },
         body:
           action === 'return' ? { reason: reason?.trim() || undefined } : {},
       });
@@ -357,10 +354,8 @@ export function WarehouseStockScreen({
     if (!productId || !Number.isInteger(parsedQty) || parsedQty <= 0) return;
     setSaving(true);
     try {
-      await apiRequest('/stock/receipts', {
-        method: 'POST',
+      await idempotentRequest('/stock/receipts', {
         token,
-        headers: { 'idempotency-key': `web-rec-${crypto.randomUUID()}` },
         body: {
           productId,
           qty: parsedQty,
@@ -634,12 +629,10 @@ export function StockCountsScreen({
       return;
     }
     try {
-      const res = await apiRequest<{ status: string; delta: number }>(
+      const res = await idempotentRequest<{ status: string; delta: number }>(
         '/stock/counts',
         {
-          method: 'POST',
           token,
-          headers: { 'idempotency-key': `web-cnt-${crypto.randomUUID()}` },
           body: { productId, countedQty: qty },
         },
       );
@@ -679,12 +672,8 @@ export function StockCountsScreen({
   async function approveCount(item: StockCountItem) {
     setErrorBox(null);
     try {
-      await apiRequest(`/stock/counts/${item.id}/approve`, {
-        method: 'POST',
+      await idempotentRequest(`/stock/counts/${item.id}/approve`, {
         token,
-        headers: {
-          'idempotency-key': `web-cnt-app-${item.id}-${crypto.randomUUID()}`,
-        },
         body: {},
       });
       onNotify(
