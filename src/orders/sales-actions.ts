@@ -65,6 +65,21 @@ export async function salesEditOrderLine(
       throw new OrderConflictError(`Cannot edit order in status ${fromStatus}`);
     }
 
+    const tenant = await trx
+      .selectFrom('tenants')
+      .select(['settings'])
+      .where('id', '=', input.tenantId)
+      .executeTakeFirstOrThrow();
+    const maxLineQty =
+      typeof tenant.settings?.['max_line_qty'] === 'number'
+        ? tenant.settings['max_line_qty']
+        : 500;
+    if (input.qty > maxLineQty) {
+      throw new InvalidOrderEditError(
+        `Quantity ${input.qty} exceeds the limit of ${maxLineQty}`,
+      );
+    }
+
     // Verify product and unit belong to this tenant AND unit belongs to product
     const unit = await trx
       .selectFrom('product_units')
