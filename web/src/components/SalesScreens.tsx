@@ -275,7 +275,11 @@ export function SalesOrdersScreen({
                   );
                 }}
               >
-                {options.slice(0, 100).map((p) => (
+                {/* The chosen product must stay listed, or the select shows another one */}
+                {(prod && !options.slice(0, 100).includes(prod)
+                  ? [prod, ...options.slice(0, 99)]
+                  : options.slice(0, 100)
+                ).map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.sku})
                   </option>
