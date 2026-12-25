@@ -8,6 +8,10 @@ import {
   type StaffSession,
 } from './api';
 import { AccountantLedgerScreen } from './components/AccountantScreens';
+import {
+  AdminSettingsScreen,
+  AdminStaffScreen,
+} from './components/AdminScreens';
 import { DemoConsole } from './components/DemoConsole';
 import {
   BrandLogo,
@@ -319,6 +323,30 @@ export function App() {
         <AccountantLedgerScreen
           token={session.token}
           role={session.user.role}
+          isMobile={isMobile}
+          onNotify={notify}
+          onChanged={() => void fetchSummary()}
+        />
+      );
+    }
+    if (tab === 'staff') {
+      return (
+        <AdminStaffScreen
+          token={session.token}
+          currentUserId={session.user.id}
+          isMobile={isMobile}
+          onNotify={notify}
+          onChanged={() => void fetchSummary()}
+        />
+      );
+    }
+    if (tab === 'settings') {
+      return (
+        <AdminSettingsScreen
+          token={session.token}
+          aiEnabled={
+            summary?.role === 'admin' ? summary.metrics.aiEnabled : true
+          }
           isMobile={isMobile}
           onNotify={notify}
           onChanged={() => void fetchSummary()}
