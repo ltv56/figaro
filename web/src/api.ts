@@ -1,3 +1,187 @@
+export type StaffRole = 'sales' | 'warehouse' | 'accountant' | 'admin';
+
+export interface StaffSession {
+  token: string;
+  user: {
+    id: string;
+    tenantId: string;
+    email: string;
+    role: StaffRole;
+  };
+  tenantSlug: string;
+}
+
+export interface LoginResponse {
+  token: string;
+  user: {
+    id: string;
+    tenantId: string;
+    email: string;
+    role: StaffRole;
+  };
+}
+
+export type HomeSummaryResponse =
+  | {
+      role: 'sales';
+      demoMode: boolean;
+      metrics: {
+        awaitingReviewOrders: number;
+        openConversations: number;
+        confirmedOrders: number;
+      };
+    }
+  | {
+      role: 'warehouse';
+      demoMode: boolean;
+      metrics: {
+        confirmedOrders: number;
+        shippingOrders: number;
+        pendingStockCounts: number;
+        uncheckedToday: number;
+      };
+    }
+  | {
+      role: 'accountant';
+      demoMode: boolean;
+      metrics: {
+        totalDebtVnd: number;
+        customersWithDebt: number;
+        customersNearLimit: number;
+      };
+    }
+  | {
+      role: 'admin';
+      demoMode: boolean;
+      metrics: {
+        awaitingReviewOrders: number;
+        pendingStockCounts: number;
+        activeStaff: number;
+        totalDebtVnd: number;
+        aiEnabled: boolean;
+      };
+    };
+
+export interface CustomerListItem {
+  id: string;
+  name: string;
+  phone: string;
+  tier: string;
+  creditLimitVnd: number | null;
+  balanceVnd: number;
+}
+
+export interface CustomerLedgerEntry {
+  id: string;
+  amountVnd: number;
+  type: string;
+  orderId: string | null;
+  note: string | null;
+  actor: string;
+  createdAt: string;
+}
+
+export interface CustomerLedgerResponse {
+  customerId: string;
+  balanceVnd: number;
+  creditLimitVnd: number | null;
+  entries: CustomerLedgerEntry[];
+}
+
+export interface FulfillmentOrderView {
+  id: string;
+  status: 'confirmed' | 'shipping' | 'delivered' | 'returned';
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  customerName: string;
+  customerPhone: string;
+  lines: Array<{
+    lineNo: number;
+    productId: string;
+    sku: string;
+    productName: string;
+    unitName: string;
+    baseQty: number;
+    qty: number;
+  }>;
+}
+
+export interface StockMovementView {
+  id: string;
+  productId: string;
+  sku: string;
+  productName: string;
+  warehouseId: string;
+  warehouseName: string;
+  qty: number;
+  type: string;
+  orderId: string | null;
+  reason: string | null;
+  actor: string;
+  createdAt: string;
+}
+
+export interface StockCountItem {
+  id: string;
+  productId: string;
+  warehouseId: string;
+  sku: string;
+  productName: string;
+  bookQty: number;
+  countedQty: number;
+  delta: number;
+  status: 'matched' | 'pending' | 'voided' | 'posted';
+  cause: string | null;
+  countedBy: string;
+  countedAt: string;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  movementId: string | null;
+  question: string | null;
+  movementsSinceCount: Array<{
+    id: string;
+    qty: number;
+    type: string;
+    orderId: string | null;
+    reason: string | null;
+    actor: string;
+    createdAt: string;
+  }>;
+}
+
+export interface DailyStockCountsResponse {
+  date: string;
+  warehouseId: string;
+  summary: {
+    matched: number;
+    discrepant: number;
+    unchecked: number;
+  };
+  counts: StockCountItem[];
+  unchecked: Array<{
+    productId: string;
+    sku: string;
+    name: string;
+    onHand: number;
+    reserved: number;
+  }>;
+}
+
+export interface StaffUserView {
+  id: string;
+  email: string;
+  role: StaffRole;
+  active: boolean;
+  createdAt?: string;
+}
+
+export interface ReservingOrderView {
+  orderId: string;
+  orderStatus: string;
+  reservedQty: number;
+}
+
 export interface DemoConversationSummary {
   id: string;
   customer_id: string;
@@ -97,7 +281,7 @@ export interface CatalogUnitView {
   unitName: string;
   baseQty: number;
   isDefault: boolean;
-  pricesByTier: Record<string, number>;
+  pricesByTier?: Record<string, number>;
 }
 
 export interface CatalogProductView {
@@ -106,6 +290,12 @@ export interface CatalogProductView {
   name: string;
   category: string | null;
   units: CatalogUnitView[];
+  stock?: Array<{
+    warehouseId: string;
+    warehouseName: string;
+    onHand: number;
+    reserved: number;
+  }>;
 }
 
 export interface SearchCandidateView {
@@ -135,6 +325,11 @@ export class ApiError extends Error {
   readonly detail: string;
   readonly shortfalls?: ShortfallItem[];
   readonly latestOrder?: Record<string, unknown>;
+  readonly reservingOrders?: ReservingOrderView[];
+  readonly creditLimitVnd?: number;
+  readonly currentDebtVnd?: number;
+  readonly committedOrdersVnd?: number;
+  readonly orderTotalVnd?: number;
 
   constructor(
     status: number,
@@ -143,6 +338,11 @@ export class ApiError extends Error {
     extra?: {
       shortfalls?: ShortfallItem[];
       latestOrder?: Record<string, unknown>;
+      reservingOrders?: ReservingOrderView[];
+      creditLimitVnd?: number;
+      currentDebtVnd?: number;
+      committedOrdersVnd?: number;
+      orderTotalVnd?: number;
     },
   ) {
     super(detail);
@@ -152,6 +352,11 @@ export class ApiError extends Error {
     this.detail = detail;
     this.shortfalls = extra?.shortfalls;
     this.latestOrder = extra?.latestOrder;
+    this.reservingOrders = extra?.reservingOrders;
+    this.creditLimitVnd = extra?.creditLimitVnd;
+    this.currentDebtVnd = extra?.currentDebtVnd;
+    this.committedOrdersVnd = extra?.committedOrdersVnd;
+    this.orderTotalVnd = extra?.orderTotalVnd;
   }
 }
 
@@ -199,7 +404,20 @@ export async function apiRequest<T>(
       typeof data['latestOrder'] === 'object' && data['latestOrder'] !== null
         ? (data['latestOrder'] as Record<string, unknown>)
         : undefined;
-    throw new ApiError(res.status, title, detail, { shortfalls, latestOrder });
+    const reservingOrders = Array.isArray(data['reservingOrders'])
+      ? (data['reservingOrders'] as ReservingOrderView[])
+      : undefined;
+    const numField = (k: string) =>
+      typeof data[k] === 'number' ? (data[k] as number) : undefined;
+    throw new ApiError(res.status, title, detail, {
+      shortfalls,
+      latestOrder,
+      reservingOrders,
+      creditLimitVnd: numField('creditLimitVnd'),
+      currentDebtVnd: numField('currentDebtVnd'),
+      committedOrdersVnd: numField('committedOrdersVnd'),
+      orderTotalVnd: numField('orderTotalVnd'),
+    });
   }
   return data as T;
 }

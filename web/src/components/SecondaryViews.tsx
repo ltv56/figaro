@@ -312,7 +312,7 @@ export function ProductsView({ salesToken, products }: ProductsViewProps) {
                     ? unitPriceForTier(defUnit, 'standard')
                     : null;
                   const vipPrice = defUnit
-                    ? (defUnit.pricesByTier['vip'] ?? null)
+                    ? (defUnit.pricesByTier?.['vip'] ?? null)
                     : null;
                   return (
                     <tr key={p.id}>
