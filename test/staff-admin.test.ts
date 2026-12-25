@@ -362,8 +362,14 @@ describe('Staff administration', () => {
     for (const query of ['limit=0', 'limit=501', 'offset=-1', 'limit=x']) {
       expect((await api('GET', `/customers?${query}`, admin)).status).toBe(400);
     }
-    const sales = await tokenOf('sale@minhan.local', 'SalePassword#1');
-    expect((await api('GET', '/customers', sales)).status).toBe(403);
+    await createUser(tenantDb, {
+      tenantId,
+      email: 'wh@minhan.local',
+      password: 'StaffPassword#1',
+      role: 'warehouse',
+    });
+    const warehouse = await tokenOf('wh@minhan.local', 'StaffPassword#1');
+    expect((await api('GET', '/customers', warehouse)).status).toBe(403);
   });
 
   test('a credit limit set by an admin blocks approval until removed', async () => {

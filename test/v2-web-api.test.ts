@@ -1,0 +1,195 @@
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import type { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import {
+  PostgreSqlContainer,
+  type StartedPostgreSqlContainer,
+} from '@testcontainers/postgresql';
+import type pg from 'pg';
+import type { PgBoss } from 'pg-boss';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import type { LlmProvider } from '../src/agent/llm-provider.js';
+import {
+  FIGARO_RUNTIME,
+  ManagedFigaroRuntime,
+} from '../src/api/runtime.service.js';
+import { AppModule } from '../src/app.module.js';
+import { createUser } from '../src/auth/users.js';
+import {
+  bootstrapPgBossOwner,
+  createAppBoss,
+} from '../src/conversation/queue.js';
+import { runMigrations } from '../src/db/migrate.js';
+import { createAppPool, createOwnerPool } from '../src/db/pool.js';
+import { seedTenantA } from '../src/db/seed.js';
+import { createTenantDb, type TenantDb } from '../src/db/tenant-db.js';
+import { recordCustomerPayment } from '../src/ledger/customer-ledger.js';
+import { approveOrder } from '../src/orders/approve.js';
+import { deliverOrder, shipOrder } from '../src/orders/fulfillment.js';
+import { createManualOrder } from '../src/orders/manual-order.js';
+
+describe('v2 Web API endpoints', () => {
+  let container: StartedPostgreSqlContainer;
+  let ownerPool: pg.Pool;
+  let appPool: pg.Pool;
+  let tenantDb: TenantDb;
+  let appBoss: PgBoss;
+  let app: INestApplication;
+  let baseUrl: string;
+  let tenantId: string;
+  let customerId: string;
+  let item: { productId: string; productUnitId: string };
+  let salesToken: string;
+  let warehouseToken: string;
+  let accountantToken: string;
+  let adminToken: string;
+  const jwtSecret = 'test-secret-v2-web-api-32-chars-min!!';
+
+  async function staffToken(
+    email: string,
+    role: 'sales' | 'warehouse' | 'accountant' | 'admin',
+  ): Promise<string> {
+    const password = 'StaffPassword#1';
+    await createUser(tenantDb, { tenantId, email, password, role });
+    const res = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tenantSlug: 'minh-an', email, password }),
+    });
+    return ((await res.json()) as { token: string }).token;
+  }
+
+  beforeAll(async () => {
+    container = await new PostgreSqlContainer('postgres:16-alpine').start();
+    const appPassword = `app_${randomUUID().replaceAll('-', '')}`;
+    ownerPool = createOwnerPool(container.getConnectionUri(), { max: 8 });
+    await runMigrations(ownerPool, { appPassword });
+    await bootstrapPgBossOwner(container.getConnectionUri(), ownerPool);
+
+    const url = new URL(container.getConnectionUri());
+    url.username = 'figaro_app';
+    url.password = appPassword;
+    appPool = createAppPool(url.toString(), { max: 12 });
+    tenantDb = createTenantDb(appPool);
+    appBoss = await createAppBoss(url.toString());
+    tenantId = (await seedTenantA(ownerPool)).tenantId;
+
+    const cust = await ownerPool.query<{ id: string }>(
+      `SELECT id FROM customers WHERE tenant_id = $1 ORDER BY name, id LIMIT 1`,
+      [tenantId],
+    );
+    customerId = cust.rows[0]!.id;
+
+    const unit = await ownerPool.query<{
+      productId: string;
+      productUnitId: string;
+    }>(
+      `SELECT u.product_id AS "productId", u.id AS "productUnitId"
+       FROM product_units u
+       JOIN inventory i ON i.product_id = u.product_id
+       JOIN price_list p ON p.product_unit_id = u.id
+       JOIN customers c ON c.id = $1 AND c.tier = p.tier
+       WHERE u.tenant_id = $2 AND i.on_hand - i.reserved >= u.base_qty * 10
+       LIMIT 1`,
+      [customerId, tenantId],
+    );
+    item = unit.rows[0]!;
+
+    const dummyProvider: LlmProvider = {
+      model: 'fake',
+      async callStructured() {
+        throw new Error('unused');
+      },
+    };
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(ManagedFigaroRuntime)
+      .useValue({})
+      .overrideProvider(FIGARO_RUNTIME)
+      .useValue({
+        appPool,
+        tenantDb,
+        boss: appBoss,
+        provider: dummyProvider,
+        jwtSecret,
+      })
+      .compile();
+    app = moduleRef.createNestApplication({ rawBody: true });
+    await app.init();
+    await app.listen(0, '127.0.0.1');
+    const addr = app.getHttpServer().address() as { port: number };
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    salesToken = await staffToken('sales@minhan.local', 'sales');
+    warehouseToken = await staffToken('wh@minhan.local', 'warehouse');
+    accountantToken = await staffToken('acc@minhan.local', 'accountant');
+    adminToken = await staffToken('admin@minhan.local', 'admin');
+  }, 120_000);
+
+  afterAll(async () => {
+    await app?.close();
+    await appBoss?.stop({ graceful: false });
+    await appPool?.end();
+    await ownerPool?.end();
+    await container?.stop();
+  });
+
+  test('1. GET /customers returns live balanceVnd and allows sales, accountant, admin (blocks warehouse)', async () => {
+    const manual = await createManualOrder(tenantDb, {
+      tenantId,
+      customerId,
+      lines: [{ ...item, qty: 2 }],
+      idempotencyKey: `ord-bal-${randomUUID()}`,
+      actor: 'sales:test',
+    });
+    const appRes = await approveOrder(tenantDb, {
+      tenantId,
+      orderId: manual.orderId,
+      expectedVersion: manual.version,
+      idempotencyKey: `app-bal-${randomUUID()}`,
+      actor: 'sales:test',
+      actorRole: 'sales',
+    });
+    const shipRes = await shipOrder(tenantDb, {
+      tenantId,
+      orderId: manual.orderId,
+      expectedVersion: appRes.version,
+      idempotencyKey: `ship-bal-${randomUUID()}`,
+      actor: 'wh:test',
+    });
+    const delRes = await deliverOrder(tenantDb, {
+      tenantId,
+      orderId: manual.orderId,
+      expectedVersion: shipRes.version,
+      idempotencyKey: `del-bal-${randomUUID()}`,
+      actor: 'wh:test',
+    });
+    await recordCustomerPayment(tenantDb, {
+      tenantId,
+      customerId,
+      amountVnd: 10_000,
+      idempotencyKey: `pay-bal-${randomUUID()}`,
+      note: 'partial',
+      actor: 'acc:test',
+    });
+
+    const expectedDebt = delRes.totalVnd - 10_000;
+
+    for (const token of [salesToken, accountantToken, adminToken]) {
+      const res = await fetch(`${baseUrl}/customers`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        customers: Array<{ id: string; balanceVnd: number }>;
+      };
+      const found = body.customers.find((c) => c.id === customerId);
+      expect(found?.balanceVnd).toBe(expectedDebt);
+    }
+
+    const whRes = await fetch(`${baseUrl}/customers`, {
+      headers: { authorization: `Bearer ${warehouseToken}` },
+    });
+    expect(whRes.status).toBe(403);
+  });
+});

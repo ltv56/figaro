@@ -1079,7 +1079,11 @@ export class FigaroController {
     @Headers('authorization') authHeader: string | undefined,
     @Query() query: unknown,
   ) {
-    const claims = await this.authenticate(authHeader, ['accountant', 'admin']);
+    const claims = await this.authenticate(authHeader, [
+      'sales',
+      'accountant',
+      'admin',
+    ]);
     const page = PageSchema.parse(query);
     return {
       customers: await listCustomers(this.rt().tenantDb, {
