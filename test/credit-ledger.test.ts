@@ -534,4 +534,58 @@ describe('Customer Ledger & Invariants 10-11: delivery debits, idempotent paymen
     });
     expect(res.status).toBe(400);
   });
+
+  // The approval sums debt and open orders in two statements, so a delivery must not land in between
+  test('7. A delivery waits while an approval holds the customer row', async () => {
+    const created = await createManualOrder(tenantDb, {
+      tenantId,
+      customerId,
+      lines: [{ productId, productUnitId: unitId, qty: 1 }],
+      idempotencyKey: `ord-lock-${randomUUID()}`,
+      actor: 'sales:1',
+    });
+    const approved = await approveOrder(tenantDb, {
+      tenantId,
+      orderId: created.orderId,
+      expectedVersion: created.version,
+      idempotencyKey: `app-lock-${randomUUID()}`,
+      actor: 'admin:1',
+      actorRole: 'admin',
+      overrideCreditLimit: true,
+      overrideReason: 'test',
+    });
+    const shipped = await shipOrder(tenantDb, {
+      tenantId,
+      orderId: approved.orderId,
+      expectedVersion: approved.version,
+      idempotencyKey: `ship-lock-${randomUUID()}`,
+      actor: 'wh:1',
+    });
+
+    const holder = await ownerPool.connect();
+    let delivered = false;
+    let delivery: Promise<void>;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM customers WHERE id = $1 FOR UPDATE', [
+        customerId,
+      ]);
+      delivery = deliverOrder(tenantDb, {
+        tenantId,
+        orderId: shipped.orderId,
+        expectedVersion: shipped.version,
+        idempotencyKey: `del-lock-${randomUUID()}`,
+        actor: 'wh:1',
+      }).then(() => {
+        delivered = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(delivered).toBe(false);
+    } finally {
+      await holder.query('COMMIT');
+      holder.release();
+    }
+    await delivery;
+    expect(delivered).toBe(true);
+  });
 });
