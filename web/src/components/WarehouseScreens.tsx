@@ -14,6 +14,7 @@ import {
   countStatusLabel,
   formatDateTime,
   movementLabel,
+  movementNote,
   normalizeVi,
   shortOrderId,
 } from '../format';
@@ -559,7 +560,7 @@ export function WarehouseStockScreen({
                     <td>{m.productName}</td>
                     <td>{movementLabel(m.type)}</td>
                     <td className="n">{m.qty > 0 ? `+${m.qty}` : m.qty}</td>
-                    <td className="v2-mut">{m.reason ?? '—'}</td>
+                    <td className="v2-mut">{movementNote(m.reason)}</td>
                   </tr>
                 ))}
               </tbody>
