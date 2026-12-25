@@ -1684,3 +1684,9 @@ td.r {
 .v2-mobile-toast {
   bottom: 70px;
 }
+
+.v2-grid4 {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}

@@ -375,6 +375,7 @@ export function App() {
     }
     return (
       <RoleHome
+        token={session.token}
         summary={summary}
         loading={loadingSummary}
         isMobile={isMobile}
