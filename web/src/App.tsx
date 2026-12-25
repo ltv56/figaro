@@ -20,6 +20,11 @@ import {
   SalesCustomersScreen,
   SalesOrdersScreen,
 } from './components/SalesScreens';
+import {
+  StockCountsScreen,
+  WarehouseFulfillmentScreen,
+  WarehouseStockScreen,
+} from './components/WarehouseScreens';
 
 const SESSION_KEY = 'figaro.staff.session';
 
@@ -273,6 +278,38 @@ export function App() {
           token={session.token}
           isMobile={isMobile}
           onNotify={notify}
+        />
+      );
+    }
+    if (tab === 'fulfillment') {
+      return (
+        <WarehouseFulfillmentScreen
+          token={session.token}
+          isMobile={isMobile}
+          onNotify={notify}
+          onChanged={() => void fetchSummary()}
+        />
+      );
+    }
+    if (tab === 'stock') {
+      return (
+        <WarehouseStockScreen
+          token={session.token}
+          isMobile={isMobile}
+          onNotify={notify}
+          onChanged={() => void fetchSummary()}
+        />
+      );
+    }
+    if (tab === 'counts') {
+      return (
+        <StockCountsScreen
+          token={session.token}
+          role={session.user.role}
+          currentUserId={session.user.id}
+          isMobile={isMobile}
+          onNotify={notify}
+          onChanged={() => void fetchSummary()}
         />
       );
     }
