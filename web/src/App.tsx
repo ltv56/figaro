@@ -7,6 +7,7 @@ import {
   type StaffRole,
   type StaffSession,
 } from './api';
+import { AccountantLedgerScreen } from './components/AccountantScreens';
 import { DemoConsole } from './components/DemoConsole';
 import {
   BrandLogo,
@@ -307,6 +308,17 @@ export function App() {
           token={session.token}
           role={session.user.role}
           currentUserId={session.user.id}
+          isMobile={isMobile}
+          onNotify={notify}
+          onChanged={() => void fetchSummary()}
+        />
+      );
+    }
+    if (tab === 'ledger') {
+      return (
+        <AccountantLedgerScreen
+          token={session.token}
+          role={session.user.role}
           isMobile={isMobile}
           onNotify={notify}
           onChanged={() => void fetchSummary()}
