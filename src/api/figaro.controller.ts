@@ -33,6 +33,12 @@ import {
   skipMessagesFromAiOffPeriod,
 } from '../conversation/worker.js';
 import {
+  approveStockCount,
+  listDailyStockCounts,
+  recordStockCount,
+  voidStockCount,
+} from '../inventory/stock-counts.js';
+import {
   recordStockAdjustment,
   recordStockReceipt,
 } from '../inventory/stock-ledger.js';
@@ -173,6 +179,25 @@ const StockAdjustmentSchema = z.object({
     .int()
     .refine((v) => v !== 0, 'qtyDelta must be non-zero'),
   reason: z.string().trim().min(1).max(500),
+});
+
+const StockCountCreateSchema = z.object({
+  productId: z.string().uuid(),
+  warehouseId: z.string().uuid().optional(),
+  countedQty: z.number().int().min(0).max(2_147_483_647),
+});
+
+const StockCountQuerySchema = z.object({
+  date: z.string().trim().min(1).optional(),
+  warehouseId: z.string().uuid().optional(),
+});
+
+const StockCountVoidSchema = z.object({
+  cause: z.string().trim().min(1).max(500),
+});
+
+const StockCountApproveSchema = z.object({
+  cause: z.string().trim().max(500).optional(),
 });
 
 // Ledger rows cannot be removed, so one absurd amount would break the balance for good
@@ -1144,6 +1169,81 @@ export class FigaroController {
       warehouseId: parsed.warehouseId,
       qtyDelta: parsed.qtyDelta,
       reason: parsed.reason,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+    });
+  }
+
+  @Post('stock/counts')
+  @HttpCode(201)
+  async createStockCount(
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const parsed = StockCountCreateSchema.parse(body);
+    return recordStockCount(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      productId: parsed.productId,
+      warehouseId: parsed.warehouseId,
+      countedQty: parsed.countedQty,
+      idempotencyKey: idempotencyKey.trim(),
+      actor: claims.sub,
+    });
+  }
+
+  @Get('stock/counts')
+  async getDailyStockCounts(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query() query: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    const parsed = StockCountQuerySchema.parse(query);
+    return listDailyStockCounts(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      date: parsed.date,
+      warehouseId: parsed.warehouseId,
+    });
+  }
+
+  @Post('stock/counts/:id/void')
+  @HttpCode(200)
+  async voidCount(
+    @Param('id') countId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['warehouse', 'admin']);
+    const parsed = StockCountVoidSchema.parse(body);
+    return voidStockCount(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      countId: z.string().uuid().parse(countId),
+      cause: parsed.cause,
+      actor: claims.sub,
+    });
+  }
+
+  @Post('stock/counts/:id/approve')
+  @HttpCode(200)
+  async approveCount(
+    @Param('id') countId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() body?: unknown,
+  ) {
+    const claims = await this.authenticate(authHeader, ['admin']);
+    if (!idempotencyKey || idempotencyKey.trim().length === 0) {
+      throw new BadRequestException('Missing Idempotency-Key header');
+    }
+    const parsed = StockCountApproveSchema.parse(body ?? {});
+    return approveStockCount(this.rt().tenantDb, {
+      tenantId: claims.tenantId,
+      countId: z.string().uuid().parse(countId),
+      cause: parsed.cause,
       idempotencyKey: idempotencyKey.trim(),
       actor: claims.sub,
     });

@@ -31,6 +31,7 @@ const ALL_TABLES = [
   'tenant_webhook_secrets',
   'users',
   'stock_movements',
+  'stock_counts',
   'customer_ledger',
 ] as const;
 
@@ -282,6 +283,24 @@ async function seedTenantFixture(
       order_id: null,
       reason: 'seed',
       actor: 'system',
+    })
+    .execute();
+
+  await ownerDb
+    .insertInto('stock_counts')
+    .values({
+      tenant_id: tenantId,
+      product_id: productId,
+      warehouse_id: warehouseId,
+      book_qty: 100,
+      counted_qty: 100,
+      delta: 0,
+      status: 'matched',
+      cause: null,
+      counted_by: 'warehouse:seed',
+      resolved_by: null,
+      resolved_at: null,
+      movement_id: null,
     })
     .execute();
 

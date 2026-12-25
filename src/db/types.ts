@@ -224,6 +224,23 @@ export interface StockMovementsTable {
   created_at: Timestamp;
 }
 
+export interface StockCountsTable {
+  id: Generated<string>;
+  tenant_id: string;
+  product_id: string;
+  warehouse_id: string;
+  book_qty: number;
+  counted_qty: number;
+  delta: number;
+  status: string;
+  cause: string | null;
+  counted_by: string;
+  counted_at: Timestamp;
+  resolved_by: string | null;
+  resolved_at: ColumnType<Date | null, Date | string | null | undefined>;
+  movement_id: string | null;
+}
+
 export interface CustomerLedgerTable {
   id: Generated<string>;
   tenant_id: string;
@@ -257,5 +274,6 @@ export interface Database {
   tenant_webhook_secrets: TenantWebhookSecretsTable;
   users: UsersTable;
   stock_movements: StockMovementsTable;
+  stock_counts: StockCountsTable;
   customer_ledger: CustomerLedgerTable;
 }
