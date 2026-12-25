@@ -7,7 +7,14 @@ import {
   type OrderView,
   type StaffRole,
 } from '../api';
-import { formatVnd, shortOrderId, statusInfo, tierLabel } from '../format';
+import {
+  formatVnd,
+  normalizeVi,
+  shortOrderId,
+  statusInfo,
+  tierLabel,
+  unitPriceForTier,
+} from '../format';
 import { CheckIcon, CloseIcon, PlusIcon, RefreshIcon } from './Icons';
 
 interface SalesOrdersProps {
@@ -41,6 +48,7 @@ export function SalesOrdersScreen({
 
   const [creating, setCreating] = useState(false);
   const [customerId, setCustomerId] = useState('');
+  const [productQuery, setProductQuery] = useState('');
   const [draftLines, setDraftLines] = useState<DraftLine[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
@@ -179,6 +187,23 @@ export function SalesOrdersScreen({
     }
   }
 
+  const selectedCustomer = customers.find((c) => c.id === customerId);
+  const prodQNorm = normalizeVi(productQuery.trim());
+  const filteredCatalog = prodQNorm
+    ? products.filter(
+        (p) =>
+          normalizeVi(p.name).includes(prodQNorm) ||
+          normalizeVi(p.sku).includes(prodQNorm),
+      )
+    : products;
+
+  const estimatedTotal = draftLines.reduce((sum, line) => {
+    const prod = products.find((p) => p.id === line.productId);
+    const unit = prod?.units.find((u) => u.id === line.productUnitId);
+    const price = unit ? unitPriceForTier(unit, selectedCustomer?.tier) : null;
+    return sum + (price !== null ? price * line.qty : 0);
+  }, 0);
+
   const manualOrderForm = creating ? (
     <form className="v2-card" onSubmit={(e) => void submitManualOrder(e)}>
       <div className="v2-row">
@@ -193,23 +218,42 @@ export function SalesOrdersScreen({
           <CloseIcon />
         </button>
       </div>
-      <label className="v2-field">
-        Khách hàng
-        <select
-          className="v2-input"
-          value={customerId}
-          onChange={(e) => setCustomerId(e.target.value)}
-        >
-          {customers.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name} ({tierLabel(c.tier)}) — Nợ {formatVnd(c.balanceVnd)}
-            </option>
-          ))}
-        </select>
-      </label>
+      <div className={isMobile ? 'v2-mobile-stack' : 'v2-grid2'}>
+        <label className="v2-field">
+          Khách hàng
+          <select
+            className="v2-input"
+            value={customerId}
+            onChange={(e) => setCustomerId(e.target.value)}
+          >
+            {customers.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} ({tierLabel(c.tier)}) — Nợ {formatVnd(c.balanceVnd)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="v2-field">
+          Lọc sản phẩm nhanh (tên hoặc SKU)
+          <input
+            className="v2-input"
+            value={productQuery}
+            onChange={(e) => setProductQuery(e.target.value)}
+            placeholder="Ví dụ: tc den, siro dao…"
+          />
+        </label>
+      </div>
       <div className="v2-mobile-stack">
         {draftLines.map((line, idx) => {
           const prod = products.find((p) => p.id === line.productId);
+          const unit = prod?.units.find((u) => u.id === line.productUnitId);
+          const unitPrice = unit
+            ? unitPriceForTier(unit, selectedCustomer?.tier)
+            : null;
+          const options =
+            prod && !filteredCatalog.some((p) => p.id === prod.id)
+              ? [prod, ...filteredCatalog]
+              : filteredCatalog;
           return (
             <div key={idx} className="v2-row">
               <select
@@ -236,7 +280,7 @@ export function SalesOrdersScreen({
                   );
                 }}
               >
-                {products.map((p) => (
+                {options.slice(0, 100).map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.sku})
                   </option>
@@ -279,6 +323,12 @@ export function SalesOrdersScreen({
                   )
                 }
               />
+              <span
+                className="v2-mut num"
+                style={{ minWidth: 96, textAlign: 'right' }}
+              >
+                {unitPrice !== null ? formatVnd(unitPrice * line.qty) : '—'}
+              </span>
               <button
                 type="button"
                 className="v2-ibtn d"
@@ -293,6 +343,12 @@ export function SalesOrdersScreen({
             </div>
           );
         })}
+      </div>
+      <div className="v2-row">
+        <span className="v2-mut">
+          Tạm tính theo bảng giá (server chốt giá khi tạo):{' '}
+          <strong className="num">{formatVnd(estimatedTotal)}</strong>
+        </span>
       </div>
       <div className="v2-row">
         <button type="button" className="v2-btn q" onClick={addDraftLine}>
