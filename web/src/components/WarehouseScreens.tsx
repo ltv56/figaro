@@ -10,6 +10,7 @@ import {
   type StockMovementView,
 } from '../api';
 import { formatDateTime, shortOrderId } from '../format';
+import { useArmedAction } from '../hooks/useArmedAction';
 import { CheckIcon, CloseIcon, RefreshIcon } from './Icons';
 
 export function WarehouseFulfillmentScreen({
@@ -32,6 +33,7 @@ export function WarehouseFulfillmentScreen({
     null,
   );
   const [returnReason, setReturnReason] = useState('');
+  const { armedKey, armOrRun } = useArmedAction();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -178,9 +180,13 @@ export function WarehouseFulfillmentScreen({
               <button
                 type="button"
                 className="v2-btn"
-                onClick={() => void act(o, 'ship')}
+                onClick={() =>
+                  armOrRun(`ship:${o.id}`, () => void act(o, 'ship'))
+                }
               >
-                Xuất kho
+                {armedKey === `ship:${o.id}`
+                  ? 'Bấm lần nữa để xuất kho'
+                  : 'Xuất kho'}
               </button>
             ) : null}
             {status === 'shipping' ? (
@@ -195,9 +201,13 @@ export function WarehouseFulfillmentScreen({
                 <button
                   type="button"
                   className="v2-btn"
-                  onClick={() => void act(o, 'deliver')}
+                  onClick={() =>
+                    armOrRun(`deliver:${o.id}`, () => void act(o, 'deliver'))
+                  }
                 >
-                  Đã giao xong
+                  {armedKey === `deliver:${o.id}`
+                    ? 'Bấm lần nữa để xác nhận giao'
+                    : 'Đã giao xong'}
                 </button>
               </div>
             ) : null}
@@ -245,18 +255,29 @@ export function WarehouseFulfillmentScreen({
                     <button
                       type="button"
                       className="v2-btn"
-                      onClick={() => void act(o, 'ship')}
+                      onClick={() =>
+                        armOrRun(`ship:${o.id}`, () => void act(o, 'ship'))
+                      }
                     >
-                      Xuất kho
+                      {armedKey === `ship:${o.id}`
+                        ? 'Bấm lần nữa để xuất'
+                        : 'Xuất kho'}
                     </button>
                   ) : status === 'shipping' ? (
                     <div className="btn-group">
                       <button
                         type="button"
                         className="v2-btn ok"
-                        onClick={() => void act(o, 'deliver')}
+                        onClick={() =>
+                          armOrRun(
+                            `deliver:${o.id}`,
+                            () => void act(o, 'deliver'),
+                          )
+                        }
                       >
-                        Đã giao
+                        {armedKey === `deliver:${o.id}`
+                          ? 'Xác nhận đã giao?'
+                          : 'Đã giao'}
                       </button>
                       <button
                         type="button"
