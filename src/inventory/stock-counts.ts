@@ -754,6 +754,7 @@ export async function listDailyStockCounts(
       resolved_by: string | null;
       resolved_at: Date | null;
       movement_id: string | null;
+      in_day: boolean;
     }>`
       SELECT
         sc.id,
@@ -770,11 +771,16 @@ export async function listDailyStockCounts(
         sc.counted_at,
         sc.resolved_by,
         sc.resolved_at,
-        sc.movement_id
+        sc.movement_id,
+        sc.counted_at >= (${dateVn}::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh') AS in_day
       FROM stock_counts sc
       JOIN products p ON p.id = sc.product_id
       WHERE sc.warehouse_id = ${warehouseId}::uuid
-        AND sc.counted_at >= (${dateVn}::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
+        -- an open discrepancy stays listed until someone resolves it
+        AND (
+          sc.status = 'pending'
+          OR sc.counted_at >= (${dateVn}::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
+        )
         AND sc.counted_at < ((${dateVn}::date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
       ORDER BY sc.counted_at DESC
     `.execute(trx);
@@ -874,7 +880,7 @@ export async function listDailyStockCounts(
       'matched' | 'pending' | 'posted'
     >();
     for (const r of dayCounts.rows) {
-      if (r.status === 'voided') continue;
+      if (!r.in_day || r.status === 'voided') continue;
       if (!latestActiveStatusByProduct.has(r.product_id)) {
         latestActiveStatusByProduct.set(r.product_id, r.status);
       }

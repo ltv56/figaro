@@ -754,4 +754,41 @@ describe('Stock Counts (slice 3b) & Invariant 12', () => {
 
     await assertLedgerMatchesInventory();
   });
+
+  test('5. A pending count from an earlier day stays listed until it is resolved', async () => {
+    const headers = {
+      authorization: `Bearer ${warehouseToken}`,
+      'content-type': 'application/json',
+    };
+    const list = async (query = '') =>
+      (await (
+        await fetch(`${baseUrl}/stock/counts${query}`, { headers })
+      ).json()) as DailyCountsResponse;
+    // A product nobody has counted today
+    const p = (await list()).unchecked[0]!;
+    const res = await fetch(`${baseUrl}/stock/counts`, {
+      method: 'POST',
+      headers: { ...headers, 'idempotency-key': `cnt-old-${randomUUID()}` },
+      body: JSON.stringify({
+        productId: p.productId,
+        countedQty: p.onHand + 1,
+      }),
+    });
+    const count = (await res.json()) as CountResponse;
+    expect(count.status).toBe('pending');
+    await ownerDb
+      .updateTable('stock_counts')
+      .set({ counted_at: new Date('2020-03-10T05:00:00Z') })
+      .where('id', '=', count.id)
+      .execute();
+
+    const today = await list();
+    expect(today.counts.some((c) => c.id === count.id)).toBe(true);
+    // It does not count as checked today
+    expect(today.unchecked.some((u) => u.productId === p.productId)).toBe(true);
+
+    // A day before the count was made does not show it
+    const earlier = await list('?date=2020-03-09');
+    expect(earlier.counts.some((c) => c.id === count.id)).toBe(false);
+  });
 });
