@@ -6,5 +6,5 @@
     "typescript/no-explicit-any": "error",
     "typescript/no-floating-promises": "error"
   },
-  "ignorePatterns": ["dist/**", "coverage/**", ".local/**"]
+  "ignorePatterns": ["dist/**", "web/dist/**", "coverage/**", ".local/**"]
 }
