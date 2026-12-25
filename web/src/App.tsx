@@ -22,6 +22,7 @@ import {
   PhoneIcon,
 } from './components/Icons';
 import { RoleHome } from './components/RoleHome';
+import { SalesInboxScreen } from './components/SalesInboxScreen';
 import {
   SalesCustomersScreen,
   SalesOrdersScreen,
@@ -42,6 +43,7 @@ interface NavItem {
 const ROLE_TABS: Record<StaffRole, NavItem[]> = {
   sales: [
     { id: 'home', label: 'Trang chủ' },
+    { id: 'inbox', label: 'Hộp thư' },
     { id: 'orders', label: 'Đơn hàng' },
     { id: 'customers', label: 'Khách hàng' },
   ],
@@ -274,6 +276,16 @@ export function App() {
 
   const tabs = ROLE_TABS[session.user.role];
   const renderContent = () => {
+    if (tab === 'inbox') {
+      return (
+        <SalesInboxScreen
+          token={session.token}
+          isMobile={isMobile}
+          onNotify={notify}
+          onOpenOrderTab={() => setTab('orders')}
+        />
+      );
+    }
     if (tab === 'orders') {
       return (
         <SalesOrdersScreen
