@@ -321,13 +321,29 @@ export function RoleHome({
             {m.aiEnabled ? 'Đang bật' : 'Đã tắt'}
           </span>
           <span className="v2-big num">{formatVnd(m.totalDebtVnd)}</span>
-          <button
-            type="button"
-            className="v2-btn q"
-            onClick={() => onNavigate('staff')}
-          >
-            Quản lý tài khoản
-          </button>
+          <div className="v2-row">
+            <button
+              type="button"
+              className="v2-btn q"
+              onClick={() => onNavigate('ledger')}
+            >
+              Công nợ
+            </button>
+            <button
+              type="button"
+              className="v2-btn q"
+              onClick={() => onNavigate('staff')}
+            >
+              Tài khoản
+            </button>
+            <button
+              type="button"
+              className="v2-btn q"
+              onClick={() => onNavigate('settings')}
+            >
+              Cài đặt
+            </button>
+          </div>
         </div>
       </div>
     );
