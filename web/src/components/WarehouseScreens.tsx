@@ -591,6 +591,7 @@ export function StockCountsScreen({
   const [voidCause, setVoidCause] = useState('');
   const [errorBox, setErrorBox] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const { armedKey, armOrRun } = useArmedAction();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -602,15 +603,12 @@ export function StockCountsScreen({
       );
       setData(res);
       if (!date) setDate(res.date);
-      if (!productId && res.unchecked[0]) {
-        setProductId(res.unchecked[0].productId);
-      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Lỗi tải kiểm kê', true);
     } finally {
       setLoading(false);
     }
-  }, [token, date, productId, onNotify]);
+  }, [token, date, onNotify]);
 
   useEffect(() => {
     void load();
@@ -699,9 +697,29 @@ export function StockCountsScreen({
     }
   }
 
+  // A product with an open discrepancy cannot be counted again
+  const openIds = new Set(
+    (data?.counts ?? [])
+      .filter((c) => c.status === 'pending')
+      .map((c) => c.productId),
+  );
+  const countable = (data?.unchecked ?? []).filter(
+    (u) => !openIds.has(u.productId),
+  );
+  const nextProductId = countable.some((u) => u.productId === productId)
+    ? productId
+    : (countable[0]?.productId ?? '');
+
+  // The select must never show another product than the one that is sent
+  useEffect(() => {
+    if (nextProductId === productId) return;
+    setProductId(nextProductId);
+    setCountedQty('');
+  }, [nextProductId, productId]);
+
   const currentActor = `user:${currentUserId}`;
   const unchNorm = normalizeVi(uncheckedQuery.trim());
-  const filteredUnchecked = (data?.unchecked ?? []).filter(
+  const filteredUnchecked = countable.filter(
     (u) =>
       !unchNorm ||
       normalizeVi(u.name).includes(unchNorm) ||
@@ -782,7 +800,7 @@ export function StockCountsScreen({
           value={productId}
           onChange={(e) => setProductId(e.target.value)}
         >
-          {(data?.unchecked ?? []).map((u) => (
+          {countable.map((u) => (
             <option key={u.productId} value={u.productId}>
               {u.name} ({u.sku}) — Sổ: {u.onHand}
             </option>
@@ -877,6 +895,9 @@ export function StockCountsScreen({
                     </span>
                   </div>
                   <div className="v2-mut">
+                    Đếm lúc {formatDateTime(c.countedAt)}
+                  </div>
+                  <div className="v2-mut">
                     Sổ: {c.bookQty} · Đếm: {c.countedQty} · Lệch:{' '}
                     <strong>{c.delta > 0 ? `+${c.delta}` : c.delta}</strong>
                   </div>
@@ -885,8 +906,13 @@ export function StockCountsScreen({
                   ) : null}
                   {c.movementsSinceCount.length > 0 ? (
                     <div className="v2-mut">
-                      Phát sinh sau lúc đếm: {c.movementsSinceCount.length}{' '}
-                      phiếu
+                      Phát sinh sau lúc đếm:{' '}
+                      {c.movementsSinceCount
+                        .map(
+                          (m) =>
+                            `${m.type} (${m.qty > 0 ? `+${m.qty}` : m.qty})`,
+                        )
+                        .join(', ')}
                     </div>
                   ) : null}
                   {role === 'admin' && c.status === 'pending' && isSelfCount ? (
@@ -907,9 +933,16 @@ export function StockCountsScreen({
                         <button
                           type="button"
                           className="v2-btn"
-                          onClick={() => void approveCount(c)}
+                          onClick={() =>
+                            armOrRun(
+                              `approve:${c.id}`,
+                              () => void approveCount(c),
+                            )
+                          }
                         >
-                          Duyệt ({c.delta > 0 ? `+${c.delta}` : c.delta})
+                          {armedKey === `approve:${c.id}`
+                            ? 'Bấm lần nữa để duyệt'
+                            : `Duyệt (${c.delta > 0 ? `+${c.delta}` : c.delta})`}
                         </button>
                       ) : null}
                     </div>
@@ -996,7 +1029,9 @@ export function StockCountsScreen({
                     <tr key={c.id}>
                       <td>
                         <strong>{c.productName}</strong>
-                        <div className="v2-mut">{c.sku}</div>
+                        <div className="v2-mut">
+                          {c.sku} · {formatDateTime(c.countedAt)}
+                        </div>
                         {c.question ? (
                           <div className="v2-warn" style={{ marginTop: 6 }}>
                             {c.question}
@@ -1042,12 +1077,24 @@ export function StockCountsScreen({
                             {canApprove ? (
                               <button
                                 type="button"
-                                className="v2-ibtn ok"
+                                className={
+                                  armedKey === `approve:${c.id}`
+                                    ? 'v2-btn'
+                                    : 'v2-ibtn ok'
+                                }
                                 aria-label="Duyệt lệch kiểm kê"
                                 title="Duyệt lệch kiểm kê"
-                                onClick={() => void approveCount(c)}
+                                onClick={() =>
+                                  armOrRun(
+                                    `approve:${c.id}`,
+                                    () => void approveCount(c),
+                                  )
+                                }
                               >
                                 <CheckIcon />
+                                {armedKey === `approve:${c.id}`
+                                  ? 'Duyệt?'
+                                  : null}
                               </button>
                             ) : null}
                             <button
