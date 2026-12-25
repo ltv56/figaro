@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiRequest,
   type ConversationStateResponse,
@@ -27,6 +27,9 @@ export function SalesInboxScreen({
   const [sending, setSending] = useState(false);
   const [loading, setLoading] = useState(false);
 
+  const selectedRef = useRef(selectedId);
+  selectedRef.current = selectedId;
+
   const loadList = useCallback(async () => {
     setLoading(true);
     try {
@@ -52,7 +55,8 @@ export function SalesInboxScreen({
           `/conversations/${convId}/messages`,
           { token },
         );
-        setThread(res);
+        // A late answer for another conversation is dropped
+        if (selectedRef.current === convId) setThread(res);
       } catch (err) {
         onNotify(
           err instanceof Error ? err.message : 'Lỗi tải hội thoại',
@@ -68,12 +72,15 @@ export function SalesInboxScreen({
   }, [loadList]);
 
   useEffect(() => {
-    if (selectedId) {
-      void loadThread(selectedId);
-    } else {
-      setThread(null);
-    }
+    setThread(null);
+    setReply('');
+    if (selectedId) void loadThread(selectedId);
   }, [selectedId, loadThread]);
+
+  function refresh() {
+    void loadList();
+    if (selectedId) void loadThread(selectedId);
+  }
 
   async function sendReply(e: React.FormEvent) {
     e.preventDefault();
@@ -214,7 +221,7 @@ export function SalesInboxScreen({
             className="v2-ibtn"
             aria-label="Làm mới hộp thư"
             title="Làm mới"
-            onClick={() => void loadList()}
+            onClick={refresh}
             disabled={loading}
           >
             <RefreshIcon />
@@ -254,7 +261,7 @@ export function SalesInboxScreen({
           className="v2-ibtn"
           aria-label="Làm mới hộp thư"
           title="Làm mới"
-          onClick={() => void loadList()}
+          onClick={refresh}
           disabled={loading}
         >
           <RefreshIcon />

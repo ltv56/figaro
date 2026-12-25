@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   apiRequest,
+  idempotentRequest,
   type CustomerLedgerResponse,
   type CustomerListItem,
   type StaffRole,
@@ -23,8 +24,8 @@ export function AccountantLedgerScreen({
 }) {
   const [customers, setCustomers] = useState<CustomerListItem[]>([]);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<CustomerListItem | null>(null);
-  const [ledger, setLedger] = useState<CustomerLedgerResponse | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [loaded, setLedger] = useState<CustomerLedgerResponse | null>(null);
   const [amountVnd, setAmountVnd] = useState('');
   const [note, setNote] = useState('');
   const [savingPay, setSavingPay] = useState(false);
@@ -40,14 +41,10 @@ export function AccountantLedgerScreen({
         { token },
       );
       setCustomers(res.customers);
-      if (selected) {
-        const refreshed = res.customers.find((c) => c.id === selected.id);
-        if (refreshed) setSelected(refreshed);
-      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Lỗi tải công nợ', true);
     }
-  }, [token, selected, onNotify]);
+  }, [token, onNotify]);
 
   const loadLedger = useCallback(
     async (customerId: string) => {
@@ -69,12 +66,15 @@ export function AccountantLedgerScreen({
   }, [loadCustomers]);
 
   useEffect(() => {
-    if (selected) {
-      void loadLedger(selected.id);
-    } else {
-      setLedger(null);
-    }
-  }, [selected, loadLedger]);
+    setEditingLimit(false);
+    setAmountVnd('');
+    setNote('');
+    if (selectedId) void loadLedger(selectedId);
+  }, [selectedId, loadLedger]);
+
+  const selected = customers.find((c) => c.id === selectedId) ?? null;
+  // A late answer for another customer is not shown
+  const ledger = loaded?.customerId === selectedId ? loaded : null;
 
   async function submitPayment(e: React.FormEvent) {
     e.preventDefault();
@@ -83,12 +83,8 @@ export function AccountantLedgerScreen({
     if (!Number.isInteger(amt) || amt <= 0) return;
     setSavingPay(true);
     try {
-      await apiRequest(`/customers/${selected.id}/payments`, {
-        method: 'POST',
+      await idempotentRequest(`/customers/${selected.id}/payments`, {
         token,
-        headers: {
-          'idempotency-key': `web-pay-${selected.id}-${crypto.randomUUID()}`,
-        },
         body: { amountVnd: amt, note: note.trim() || undefined },
       });
       onNotify(`Đã ghi thu ${formatVnd(amt)} cho ${selected.name}`);
@@ -300,7 +296,7 @@ export function AccountantLedgerScreen({
           <button
             type="button"
             className="v2-btn q"
-            onClick={() => setSelected(null)}
+            onClick={() => setSelectedId(null)}
           >
             <BackIcon /> Danh sách khách hàng
           </button>
@@ -326,7 +322,7 @@ export function AccountantLedgerScreen({
               key={c.id}
               type="button"
               className="v2-card v2-click"
-              onClick={() => setSelected(c)}
+              onClick={() => setSelectedId(c.id)}
             >
               <div className="v2-row">
                 <strong>{c.name}</strong>
@@ -416,7 +412,7 @@ export function AccountantLedgerScreen({
                       <button
                         type="button"
                         className="v2-btn q"
-                        onClick={() => setSelected(c)}
+                        onClick={() => setSelectedId(c.id)}
                       >
                         Sổ nợ
                       </button>

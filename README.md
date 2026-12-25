@@ -76,41 +76,41 @@ pnpm check
 
 All inputs are validated with Zod; errors use RFC 9457 `application/problem+json`.
 
-| Method         | Path                                      | Role                     | Description                                                                                        |
-| -------------- | ----------------------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------- |
-| `POST`         | `/auth/login`                             | Staff                    | Authenticate staff user (`sales`, `warehouse`, `accountant`, `admin`) with immediate revocation    |
-| `POST`         | `/webhooks/:tenantSlug/chat`              | Channel                  | Resolve tenant via narrow `SECURITY DEFINER` lookup, dedup message, enqueue debounce job           |
-| `GET`          | `/home/summary`                           | Staff                    | Role-scoped home page metrics (no money fields for warehouse)                                      |
-| `GET`          | `/conversations`                          | Sales, Admin             | Paginated conversation list with customer info and latest message                                  |
-| `POST` / `GET` | `/conversations/:id/messages`             | Customer, Sales          | Send/list messages and latest draft order                                                          |
-| `POST`         | `/conversations/:id/takeover` / `release` | Sales                    | Pause or resume bot for a conversation                                                             |
-| `POST`         | `/orders`                                 | Sales, Admin             | Create a manual order (`Idempotency-Key`, server-only tier pricing, enters `awaiting_review`)      |
-| `POST`         | `/orders/:id/customer-confirm`            | Customer                 | Confirm draft with optimistic `version` check (409 returns latest version)                         |
-| `GET`          | `/review-queue`                           | Sales                    | List orders awaiting review (`?status=all` for full list)                                          |
-| `PATCH`        | `/orders/:id/lines/:lineNo`               | Sales                    | Edit line (`If-Match`), recompute price, bump version (chat returns to `awaiting_customer`)        |
-| `POST`         | `/orders/:id/approve`                     | Sales, Admin             | Approve with `Idempotency-Key` + `If-Match`, check credit limit & reserve stock in one transaction |
-| `POST`         | `/orders/:id/ship` / `deliver` / `return` | Warehouse, Admin         | Warehouse fulfillment transitions (`Idempotency-Key` + `If-Match`, stock & ledger postings)        |
-| `GET`          | `/fulfillment/orders`                     | Warehouse, Admin         | Fulfillment orders (`confirmed`, `shipping`, `delivered`, `returned`) without money fields         |
-| `GET`          | `/stock/movements`                        | Warehouse, Admin         | Paginated append-only stock movement history without money fields                                  |
-| `GET`          | `/products`                               | Sales, Warehouse, Admin  | Active products with units and stock; the warehouse gets no prices                                 |
-| `POST`         | `/orders/:id/reject` / `cancel`           | Sales / Customer         | Reject or cancel (releases reservations in sorted order; disallowed once `shipping`)               |
-| `POST`         | `/stock/receipts`                         | Warehouse, Admin         | Record idempotent stock receipts in `inventory` and append-only `stock_movements`                  |
-| `POST`         | `/stock/adjustments`                      | Admin                    | Record reasoned manual stock adjustments (restricted to admin so warehouse uses stock counts)      |
-| `POST` / `GET` | `/stock/counts`                           | Warehouse, Admin         | Submit physical count (server reads `on_hand`); view daily matched/discrepant/unchecked (VN time)  |
-| `POST`         | `/stock/counts/:id/void`                  | Warehouse, Admin         | Void a pending count with a mandatory cause (kept in history, allows recount)                      |
-| `POST`         | `/stock/counts/:id/approve`               | Admin                    | Approve a pending count (`Idempotency-Key`, different actor than counter; adds `delta` to stock)   |
-| `GET` / `POST` | `/admin/users`                            | Admin                    | List and create staff accounts (first admin: `pnpm staff:create`)                                  |
-| `PATCH`        | `/admin/users/:id`                        | Admin                    | Lock, unlock or change role; one active admin always remains                                       |
-| `PUT`          | `/admin/customers/:id/credit-limit`       | Admin                    | Set or clear (`null`) a customer credit limit                                                      |
-| `GET`          | `/customers`                              | Sales, Accountant, Admin | Page through customers with live `balanceVnd` and credit limits                                    |
-| `GET`          | `/customers/:id/ledger`                   | Accountant, Sales, Admin | View customer balance (`SUM(amount_vnd)`) and append-only ledger history                           |
-| `POST`         | `/customers/:id/payments`                 | Accountant, Admin        | Record idempotent customer payment in `customer_ledger` (`Idempotency-Key`)                        |
-| `GET`          | `/orders/:id/audit`                       | Sales                    | Append-only audit trail for an order                                                               |
-| `GET`          | `/audit`                                  | Sales, Admin             | Tenant-wide append-only activity log                                                               |
-| `POST`         | `/admin/catalog/import`                   | Admin                    | Atomic all-or-nothing CSV import (products, units, prices, aliases, inventory)                     |
-| `PUT`          | `/admin/settings`                         | Admin                    | Update tenant settings including `ai_enabled` toggle (column-level `UPDATE (settings)` grant)      |
-| `GET`          | `/products`                               | Sales, Admin             | List active products with units and prices by tier                                                 |
-| `GET`          | `/products/search?q=`                     | Sales, Admin             | Inspect live Vietnamese search ranking, alias match type, and pack-spec match                      |
+| Method         | Path                                      | Role                     | Description                                                                                                                        |
+| -------------- | ----------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `POST`         | `/auth/login`                             | Staff                    | Authenticate staff user (`sales`, `warehouse`, `accountant`, `admin`) with immediate revocation                                    |
+| `POST`         | `/webhooks/:tenantSlug/chat`              | Channel                  | Resolve tenant via narrow `SECURITY DEFINER` lookup, dedup message, enqueue debounce job                                           |
+| `GET`          | `/home/summary`                           | Staff                    | Role-scoped home page metrics (no money fields for warehouse)                                                                      |
+| `GET`          | `/conversations`                          | Sales, Admin             | Paginated conversation list with customer info and latest message                                                                  |
+| `POST` / `GET` | `/conversations/:id/messages`             | Customer, Sales          | Send/list messages and latest draft order                                                                                          |
+| `POST`         | `/conversations/:id/takeover` / `release` | Sales                    | Pause or resume bot for a conversation                                                                                             |
+| `POST`         | `/orders`                                 | Sales, Admin             | Create a manual order (`Idempotency-Key`, server-only tier pricing, enters `awaiting_review`)                                      |
+| `POST`         | `/orders/:id/customer-confirm`            | Customer                 | Confirm draft with optimistic `version` check (409 returns latest version)                                                         |
+| `GET`          | `/review-queue`                           | Sales                    | List orders awaiting review (`?status=all` for full list)                                                                          |
+| `PATCH`        | `/orders/:id/lines/:lineNo`               | Sales                    | Edit line (`If-Match`), recompute price, bump version (chat returns to `awaiting_customer`)                                        |
+| `POST`         | `/orders/:id/approve`                     | Sales, Admin             | Approve with `Idempotency-Key` + `If-Match`, check credit limit & reserve stock in one transaction                                 |
+| `POST`         | `/orders/:id/ship` / `deliver` / `return` | Warehouse, Admin         | Warehouse fulfillment transitions (`Idempotency-Key` + `If-Match`, stock & ledger postings)                                        |
+| `GET`          | `/fulfillment/orders`                     | Warehouse, Admin         | Fulfillment orders (`confirmed`, `shipping`, `delivered`, `returned`) without money fields                                         |
+| `GET`          | `/stock/movements`                        | Warehouse, Admin         | Paginated append-only stock movement history without money fields                                                                  |
+| `GET`          | `/products`                               | Sales, Warehouse, Admin  | Active products with units and stock; the warehouse gets no prices                                                                 |
+| `POST`         | `/orders/:id/reject` / `cancel`           | Sales / Customer         | Reject or cancel (releases reservations in sorted order; disallowed once `shipping`)                                               |
+| `POST`         | `/stock/receipts`                         | Warehouse, Admin         | Record idempotent stock receipts in `inventory` and append-only `stock_movements`                                                  |
+| `POST`         | `/stock/adjustments`                      | Admin                    | Record reasoned manual stock adjustments (restricted to admin so warehouse uses stock counts)                                      |
+| `POST` / `GET` | `/stock/counts`                           | Warehouse, Admin         | Submit physical count (server reads `on_hand`); view daily matched/discrepant/unchecked (VN time), open pending counts stay listed |
+| `POST`         | `/stock/counts/:id/void`                  | Warehouse, Admin         | Void a pending count with a mandatory cause (kept in history, allows recount)                                                      |
+| `POST`         | `/stock/counts/:id/approve`               | Admin                    | Approve a pending count (`Idempotency-Key`, different actor than counter; adds `delta` to stock)                                   |
+| `GET` / `POST` | `/admin/users`                            | Admin                    | List and create staff accounts (first admin: `pnpm staff:create`)                                                                  |
+| `PATCH`        | `/admin/users/:id`                        | Admin                    | Lock, unlock or change role; one active admin always remains                                                                       |
+| `PUT`          | `/admin/customers/:id/credit-limit`       | Admin                    | Set or clear (`null`) a customer credit limit                                                                                      |
+| `GET`          | `/customers`                              | Sales, Accountant, Admin | Page through customers with live `balanceVnd` and credit limits                                                                    |
+| `GET`          | `/customers/:id/ledger`                   | Accountant, Sales, Admin | View customer balance (`SUM(amount_vnd)`) and append-only ledger history                                                           |
+| `POST`         | `/customers/:id/payments`                 | Accountant, Admin        | Record idempotent customer payment in `customer_ledger` (`Idempotency-Key`)                                                        |
+| `GET`          | `/orders/:id/audit`                       | Sales                    | Append-only audit trail for an order                                                                                               |
+| `GET`          | `/audit`                                  | Sales, Admin             | Tenant-wide append-only activity log                                                                                               |
+| `POST`         | `/admin/catalog/import`                   | Admin                    | Atomic all-or-nothing CSV import (products, units, prices, aliases, inventory)                                                     |
+| `PUT`          | `/admin/settings`                         | Admin                    | Update tenant settings including `ai_enabled` toggle (column-level `UPDATE (settings)` grant)                                      |
+| `GET`          | `/products`                               | Sales, Admin             | List active products with units and prices by tier                                                                                 |
+| `GET`          | `/products/search?q=`                     | Sales, Admin             | Inspect live Vietnamese search ranking, alias match type, and pack-spec match                                                      |
 
 ## Evaluation
 
