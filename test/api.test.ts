@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { request } from 'node:http';
 import path from 'node:path';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -13,6 +14,7 @@ import type { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import type { LlmProvider } from '../src/agent/llm-provider.js';
 import { getJwtSecret, signToken } from '../src/api/auth.js';
+import { configureApp } from '../src/api/configure-app.js';
 import { signWebhookPayload } from '../src/api/webhook-signature.js';
 import {
   FIGARO_RUNTIME,
@@ -125,6 +127,7 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
 
     // Also attach runtime directly onto AppModule via custom provider
     app = mod.createNestApplication({ rawBody: true });
+    configureApp(app);
     await app.listen(0, '127.0.0.1');
     baseUrl = await app.getUrl();
   });
@@ -829,5 +832,133 @@ describe('REST API end-to-end (RFC 9457, JWT auth, full order flow)', () => {
       if (prevDemo === undefined) delete process.env['DEMO_MODE'];
       else process.env['DEMO_MODE'] = prevDemo;
     }
+  });
+
+  test('unsigned webhook calls do not use up the quota of signed ones', async () => {
+    const prev = process.env['WEBHOOK_RATE_LIMIT_PER_MIN'];
+    process.env['WEBHOOK_RATE_LIMIT_PER_MIN'] = '20';
+    try {
+      const body = JSON.stringify({
+        customerId,
+        channelMessageId: `wh-${randomUUID()}`,
+        text: '5 bich tc den',
+      });
+      const send = (localAddress: string, headers: Record<string, string>) =>
+        new Promise<number>((resolve, reject) => {
+          const req = request(
+            `${baseUrl}/webhooks/minh-an/chat`,
+            {
+              method: 'POST',
+              localAddress,
+              headers: { 'content-type': 'application/json', ...headers },
+            },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode ?? 0);
+            },
+          );
+          req.on('error', reject);
+          req.end(body);
+        });
+      for (let i = 0; i < 25; i++) await send('127.0.0.2', {});
+      expect(await send('127.0.0.2', {})).toBe(429);
+
+      const { secret } = await tenantDb.withTenant(tenantId, (trx) =>
+        trx
+          .selectFrom('tenant_webhook_secrets')
+          .select(['secret'])
+          .executeTakeFirstOrThrow(),
+      );
+      const nowSec = Math.floor(Date.now() / 1000);
+      const signed = await send('127.0.0.3', {
+        'x-figaro-timestamp': String(nowSec),
+        'x-figaro-signature': signWebhookPayload(secret, nowSec, body),
+      });
+      expect(signed).toBe(200);
+    } finally {
+      if (prev === undefined) delete process.env['WEBHOOK_RATE_LIMIT_PER_MIN'];
+      else process.env['WEBHOOK_RATE_LIMIT_PER_MIN'] = prev;
+    }
+  });
+
+  test('bad logins from one address do not lock out another', async () => {
+    const prev = process.env['LOGIN_RATE_LIMIT_PER_MIN'];
+    process.env['LOGIN_RATE_LIMIT_PER_MIN'] = '3';
+    const login = (localAddress: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = request(
+          `${baseUrl}/auth/login`,
+          {
+            method: 'POST',
+            localAddress,
+            headers: { 'content-type': 'application/json' },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on('error', reject);
+        req.end(
+          JSON.stringify({
+            tenantSlug: 'minh-an',
+            email: 'target@example.test',
+            password: 'wrong-password',
+          }),
+        );
+      });
+    try {
+      for (let i = 0; i < 3; i++) expect(await login('127.0.0.2')).toBe(401);
+      expect(await login('127.0.0.2')).toBe(429);
+      expect(await login('127.0.0.3')).toBe(401);
+      // Changing address does not give unlimited guesses on one account
+      const statuses: number[] = [];
+      for (let i = 4; i < 25; i++) {
+        statuses.push(await login(`127.0.0.${i}`));
+      }
+      expect(statuses).toContain(429);
+    } finally {
+      if (prev === undefined) delete process.env['LOGIN_RATE_LIMIT_PER_MIN'];
+      else process.env['LOGIN_RATE_LIMIT_PER_MIN'] = prev;
+    }
+  });
+
+  test('bad ids are rejected without leaking database messages', async () => {
+    const headers = {
+      authorization: `Bearer ${salesToken}`,
+      'content-type': 'application/json',
+    };
+    const badId = await fetch(`${baseUrl}/orders/abc/audit`, { headers });
+    expect(badId.status).toBe(400);
+    expect(await badId.text()).not.toContain('uuid:');
+
+    const unknown = await fetch(
+      `${baseUrl}/conversations/${randomUUID()}/messages`,
+      { method: 'POST', headers, body: JSON.stringify({ text: 'chao' }) },
+    );
+    expect(unknown.status).toBe(404);
+    expect(await unknown.text()).not.toContain('constraint');
+  });
+
+  test('catalog import takes the sample file and reports bad rows', async () => {
+    const importCsv = (csvText: string) =>
+      fetch(`${baseUrl}/admin/catalog/import`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ csvText }),
+      });
+    const csv = await readFile(
+      path.join(import.meta.dirname, '../data/tenant-a-catalog.csv'),
+      'utf8',
+    );
+    expect((await importCsv(csv)).status).toBe(200);
+
+    const bad = await importCsv(`${csv.split('\n')[0]}\nonly-one-cell\n`);
+    expect(bad.status).toBe(400);
+    const body = (await bad.json()) as { errors?: unknown[] };
+    expect(body.errors?.length).toBeGreaterThan(0);
   });
 });

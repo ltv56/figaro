@@ -25,6 +25,7 @@ import {
   ExtractOrderSchema,
   type ExtractOrderOutput,
 } from './schemas.js';
+import { normalizeVietnamese } from '../matching/normalize.js';
 
 export interface TenantMatchingSettings {
   autoAcceptThreshold: number;
@@ -613,7 +614,16 @@ export async function runMatchingPipeline(
   const finalLines = mergeTurnActionsWithOpenOrder(
     input.openOrderLines ?? [],
     turnActions,
+    input.messages,
   );
+
+  if (finalLines.some((l) => (l.qty ?? 0) > input.settings.maxLineQty)) {
+    return {
+      outcome: 'handoff_sales',
+      intent: 'order',
+      reason: 'quantity_over_limit',
+    };
+  }
 
   if (finalLines.length === 0) {
     return {
@@ -696,6 +706,35 @@ function openLineToProcessed(l: OpenOrderContextLine): ProcessedOrderLine {
   };
 }
 
+// Accents are already stripped. "muoi" after a digit means tens, which stays unmatched.
+const NUMBER_WORDS = [
+  'mot',
+  'hai',
+  'ba',
+  'bon',
+  'nam',
+  'sau',
+  'bay',
+  'tam',
+  'chin',
+  'muoi',
+];
+
+// "them 2" with qty 2 means two more. A different qty means the AI already added them up.
+function isExtraQty(line: ProcessedOrderLine, messages: string[]): boolean {
+  const raw = normalizeVietnamese(line.rawText);
+  const words = NUMBER_WORDS.join('|');
+  const match = new RegExp(
+    `\\bthem\\b\\D{0,20}?(?:(\\d+)|\\b(${words})\\b)`,
+  ).exec(raw);
+  const said = match?.[1] ?? NUMBER_WORDS.indexOf(match?.[2] ?? '') + 1;
+  // Text from an earlier turn must not be added twice
+  return (
+    Number(said) === line.qty &&
+    messages.some((m) => normalizeVietnamese(m).includes(raw))
+  );
+}
+
 function mergeTurnActionsWithOpenOrder(
   openOrderLines: OpenOrderContextLine[],
   actions: Array<
@@ -711,6 +750,7 @@ function mergeTurnActionsWithOpenOrder(
         line: ProcessedOrderLine;
       }
   >,
+  messages: string[],
 ): ProcessedOrderLine[] {
   if (openOrderLines.length === 0) {
     return actions
@@ -729,6 +769,24 @@ function mergeTurnActionsWithOpenOrder(
     removed: false,
     line: openLineToProcessed(l),
   }));
+
+  function replace(idx: number, line: ProcessedOrderLine) {
+    const old = slots[idx]!.line;
+    if (
+      old.decision === 'auto_accept' &&
+      line.decision === 'auto_accept' &&
+      old.productId === line.productId &&
+      isExtraQty(line, messages)
+    ) {
+      if (old.productUnitId === line.productUnitId) {
+        slots[idx]!.line = { ...line, qty: old.qty! + line.qty! };
+      } else {
+        slots.push({ origLineNo: null, removed: false, line });
+      }
+      return;
+    }
+    slots[idx]!.line = line;
+  }
 
   for (const act of actions) {
     if (act.kind === 'remove') {
@@ -754,18 +812,23 @@ function mergeTurnActionsWithOpenOrder(
         (s) => !s.removed && s.origLineNo === act.targetLineNo,
       );
       if (idx >= 0) {
-        slots[idx]!.line = act.line;
+        replace(idx, act.line);
         continue;
       }
     }
 
     // 2. Match existing line with same productId (e.g., qty edit or AI repeating an unchanged line)
     if (act.line.productId !== null) {
-      const sameProdIdx = slots.findIndex(
-        (s) => !s.removed && s.line.productId === act.line.productId,
+      const sameProduct = (s: (typeof slots)[number]) =>
+        !s.removed && s.line.productId === act.line.productId;
+      const sameUnitIdx = slots.findIndex(
+        (s) =>
+          sameProduct(s) && s.line.productUnitId === act.line.productUnitId,
       );
+      const sameProdIdx =
+        sameUnitIdx >= 0 ? sameUnitIdx : slots.findIndex(sameProduct);
       if (sameProdIdx >= 0) {
-        slots[sameProdIdx]!.line = act.line;
+        replace(sameProdIdx, act.line);
         continue;
       }
 

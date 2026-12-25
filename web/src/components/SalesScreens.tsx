@@ -16,6 +16,7 @@ import {
   tierLabel,
   unitPriceForTier,
 } from '../format';
+import { useArmedAction } from '../hooks/useArmedAction';
 import { CheckIcon, CloseIcon, PlusIcon, RefreshIcon } from './Icons';
 
 interface SalesOrdersProps {
@@ -24,6 +25,30 @@ interface SalesOrdersProps {
   isMobile: boolean;
   onNotify: (msg: string, isError?: boolean) => void;
   onChanged: () => void;
+}
+
+function lineSummary(o: OrderView): string {
+  return o.lines
+    .map(
+      (l) =>
+        `${l.qty ?? '?'} ${l.unit_name ?? ''} ${l.product_name ?? l.raw_text}`,
+    )
+    .join(' · ');
+}
+
+// The same things the order slip makes staff check before approving
+function reviewWarnings(o: OrderView): string[] {
+  const warnings: string[] = [];
+  const unseen = o.unseen_customer_messages_count ?? 0;
+  if (unseen > 0) warnings.push(`${unseen} tin mới sau khi khách xác nhận`);
+  const unsure = o.lines.filter(
+    (l) =>
+      l.match_status !== 'sales_edited' &&
+      l.match_score !== null &&
+      l.match_score < 0.95,
+  ).length;
+  if (unsure > 0) warnings.push(`${unsure} dòng chưa chắc đúng hàng`);
+  return warnings;
 }
 
 interface DraftLine {
@@ -61,6 +86,7 @@ export function SalesOrdersScreen({
   const [rejectOrder, setRejectOrder] = useState<OrderView | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [actionErr, setActionErr] = useState<string | null>(null);
+  const { armedKey, armOrRun } = useArmedAction();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -275,7 +301,11 @@ export function SalesOrdersScreen({
                   );
                 }}
               >
-                {options.slice(0, 100).map((p) => (
+                {/* The chosen product must stay listed, or the select shows another one */}
+                {(prod && !options.slice(0, 100).includes(prod)
+                  ? [prod, ...options.slice(0, 99)]
+                  : options.slice(0, 100)
+                ).map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.sku})
                   </option>
@@ -483,6 +513,14 @@ export function SalesOrdersScreen({
               <div className="v2-mut">
                 #{shortOrderId(o.id)} · {o.lines.length} dòng · v{o.version}
               </div>
+              <div>{lineSummary(o)}</div>
+              {o.status === 'awaiting_review'
+                ? reviewWarnings(o).map((w) => (
+                    <div key={w} className="v2-warn">
+                      {w}
+                    </div>
+                  ))
+                : null}
               <div className="v2-big num">{formatVnd(o.total_vnd)}</div>
               {o.status === 'awaiting_review' ? (
                 <div className="v2-row">
@@ -496,9 +534,13 @@ export function SalesOrdersScreen({
                   <button
                     type="button"
                     className="v2-btn"
-                    onClick={() => void handleApprove(o)}
+                    onClick={() =>
+                      armOrRun(`approve:${o.id}`, () => void handleApprove(o))
+                    }
                   >
-                    Duyệt & giữ hàng
+                    {armedKey === `approve:${o.id}`
+                      ? 'Bấm lần nữa để duyệt'
+                      : 'Duyệt & giữ hàng'}
                   </button>
                 </div>
               ) : null}
@@ -525,7 +567,7 @@ export function SalesOrdersScreen({
             <tr>
               <th>Đơn</th>
               <th>Khách hàng</th>
-              <th>Số dòng</th>
+              <th>Mặt hàng</th>
               <th className="n">Tổng tiền</th>
               <th>Trạng thái</th>
               <th>Thao tác</th>
@@ -541,7 +583,16 @@ export function SalesOrdersScreen({
                     <strong>{o.customer_name ?? 'Khách hàng'}</strong>
                     <div className="v2-mut">{tierLabel(o.customer_tier)}</div>
                   </td>
-                  <td>{o.lines.length} dòng</td>
+                  <td>
+                    {lineSummary(o)}
+                    {o.status === 'awaiting_review'
+                      ? reviewWarnings(o).map((w) => (
+                          <div key={w} className="v2-warn">
+                            {w}
+                          </div>
+                        ))
+                      : null}
+                  </td>
                   <td className="n">{formatVnd(o.total_vnd)}</td>
                   <td>
                     <span className="v2-tag">{st.label}</span>
@@ -551,12 +602,22 @@ export function SalesOrdersScreen({
                       <div className="btn-group">
                         <button
                           type="button"
-                          className="v2-ibtn ok"
+                          className={
+                            armedKey === `approve:${o.id}`
+                              ? 'v2-btn'
+                              : 'v2-ibtn ok'
+                          }
                           aria-label="Duyệt và giữ hàng"
                           title="Duyệt và giữ hàng"
-                          onClick={() => void handleApprove(o)}
+                          onClick={() =>
+                            armOrRun(
+                              `approve:${o.id}`,
+                              () => void handleApprove(o),
+                            )
+                          }
                         >
                           <CheckIcon />
+                          {armedKey === `approve:${o.id}` ? 'Duyệt?' : null}
                         </button>
                         <button
                           type="button"

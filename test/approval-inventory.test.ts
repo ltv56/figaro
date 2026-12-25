@@ -647,6 +647,20 @@ describe('Order approval, inventory reservation, cancel, and concurrency invaria
     });
     expect(custConfirmed.status).toBe('awaiting_review');
 
+    // The tenant's quantity cap also applies to a sales edit
+    await expect(
+      salesEditOrderLine(tenantDb, {
+        tenantId,
+        orderId: draft.orderId,
+        lineNo: 1,
+        expectedVersion: custConfirmed.version,
+        productId: prodB.productId,
+        productUnitId: prodB.unitIds['chai']!,
+        qty: 501,
+        actor: 'sales:linh',
+      }),
+    ).rejects.toThrow(/quantity/i);
+
     // Sales edits line to prodB -> status returns to awaiting_customer (version 3), price recomputed on server
     const edited = await salesEditOrderLine(tenantDb, {
       tenantId,

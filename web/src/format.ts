@@ -89,6 +89,11 @@ const ROLE: Record<string, string> = {
 export const countStatusLabel = (s: string) => COUNT_STATUS[s] ?? s;
 export const movementLabel = (t: string) => MOVEMENT_TYPE[t] ?? t;
 export const ledgerTypeLabel = (t: string) => LEDGER_TYPE[t] ?? t;
+export function movementNote(reason: string | null | undefined): string {
+  if (reason?.startsWith('stock_count:')) return 'Phiếu kiểm kê';
+  return reason ?? '—';
+}
+
 export const roleLabel = (r: string) => ROLE[r] ?? r;
 
 export function customerInitials(name: string): string {
